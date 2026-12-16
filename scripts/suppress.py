@@ -4,6 +4,9 @@ Appends `value,type,reason,added_by,added_on` to wiki/suppression.csv (once:
 re-running is a no-op), sets every matching contact to `status: do_not_contact`,
 and sets the account to `stage: do_not_contact` when it has no active contact
 left. Anyone may suppress any contact: an opt-out is never blocked by ownership.
+With an `origin` remote it then commits only those files and pushes at once
+(`--no-share` skips this): send.py reads origin's list before every send, so a
+teammate's next send already sees the opt-out.
 
     python3 scripts/suppress.py --email jane@acme.example --reason unsubscribe
     python3 scripts/suppress.py --domain acme.example --reason unsubscribe   # whole company, only on request
@@ -124,6 +127,33 @@ def suppress(root: Path, value: str, kind: str, reason: str, by: str) -> dict:
     return {"value": value, "type": kind, "added": not exists, "contacts": contacts, "accounts_stopped": stopped}
 
 
+def share_now(root: Path, res: dict, by: str) -> str:
+    """Commit only the suppression change and push it at once, so teammates' send.py sees it on origin
+    (send.py reads origin's list before every send). Returns 'pushed', 'local' or a warning."""
+    if "origin" not in mc.git_remotes(root):
+        return "local (no origin)"
+    paths = ["wiki/suppression.csv", "wiki/log.md"] + [f"wiki/contacts/{c}.md" for c in res["contacts"]] + \
+        [f"wiki/accounts/{a}.md" for a in res["accounts_stopped"]]
+    paths = [p for p in paths if (root / p).is_file()]
+    mc.run_git(["add", "--", *paths], cwd=root, timeout=30)
+    code, _, err = mc.run_git(["commit", "-q", "-m", f"mama({by}): suppress {res['type']} {res['value']}", "--", *paths],
+                              cwd=root, timeout=60)
+    if code != 0 and "nothing" not in err.lower():
+        return f"not shared: commit failed ({(err.strip().splitlines() or ['?'])[-1]}); run `python3 scripts/sync.py`"
+    for _ in range(2):
+        code, _, err = mc.run_git(["push", "-q", "origin", "HEAD"], cwd=root, timeout=120)
+        if code == 0:
+            return "pushed"
+        pcode, _, perr = mc.run_git(["pull", "--rebase", "--autostash", "-q", "origin"], cwd=root, timeout=120)
+        if pcode != 0:
+            if mc.rebase_in_progress(root):
+                mc.run_git(["rebase", "--abort"], cwd=root, timeout=60)
+            err = perr
+            break
+    return (f"not shared yet: push failed ({(err.strip().splitlines() or ['?'])[-1]}). It is in your local list; "
+            f"run `python3 scripts/sync.py` as soon as you can")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Add an email or domain to wiki/suppression.csv and stop its contacts.")
     g = ap.add_mutually_exclusive_group(required=True)
@@ -137,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="possible opt-out: block the contact now (status unsubscribe_suspected), no suppression row")
     m.add_argument("--clear-suspect", action="store_true",
                    help="the rep says the held reply was not an opt-out: status back to active")
+    ap.add_argument("--no-share", action="store_true", help="do not commit and push the change now")
     args = ap.parse_args(argv)
     mc.setup_stdout()
     if mc.yaml is None:
@@ -169,6 +200,8 @@ def main(argv: list[str] | None = None) -> int:
         print("--email needs a full address; use --domain for a whole company")
         return 1
     res = suppress(root, args.email or args.domain, "email" if args.email else "domain", args.reason, by)
+    if res["added"] and not args.no_share:
+        res["shared"] = share_now(root, res, by)
     print(json.dumps(res, indent=2))
     return 0
 

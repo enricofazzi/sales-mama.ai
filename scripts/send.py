@@ -14,6 +14,22 @@ Two steps, so a person always sees what goes out before it goes:
         the checks, sends, and logs log/approvals.csv, a `sent` row in
         log/touches.csv, the account's touch history and wiki/log.md.
 
+    python3 scripts/send.py --reconcile [--json]
+    python3 scripts/send.py --reconcile --mark <key> --as sent|not_sent
+        Settles sends whose outcome is unknown (outbox.py). Email: the Gmail draft
+        still exists -> not sent; gone and a message in Sent carries our
+        X-Sales-Mama-Key -> sent; otherwise it stays uncertain and the rep decides
+        with --mark (WhatsApp is always the rep's call).
+
+At most once (scripts/outbox.py): each send is journaled before the API call; a
+send with no clear answer becomes `uncertain`, counts in the quota and is never
+retried until --reconcile settles it. One --send at a time per repo (lock).
+No send on any channel without a read of `origin` in the last 10 minutes (its
+suppression list and the `paused_until` team switch). Test transports
+(MAMA_SEND_TRANSPORT=fake, MAMA_FAKEAPI) work only in a sandbox repo (no origin,
+or origin on the local disk); a real send refuses a pinned clock (MAMA_NOW,
+MAMA_TODAY).
+
 Hard refusals, whatever the agent says: sending switched off in
 knowledge/sending.yaml; the account's market not in markets.yaml `live`
 (ADR-0005); the nightly runner (env MAMA_RUNNER); not the account
@@ -37,6 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import channels as ch  # noqa: E402
 import draft_check as dc  # noqa: E402
 import mama_common as mc  # noqa: E402
+import outbox as ob  # noqa: E402
 
 APPROVAL_FIELDS = ("ts", "rep", "preview", "item", "draft", "account", "contact", "channel", "step", "to",
                    "body_sha256", "decision", "detail", "ref")
@@ -60,6 +77,27 @@ def global_refusal(root: Path, user: dict | None, cfg: dict) -> str:
         return "unknown user: run mama-setup"
     if not cfg.get("enabled"):
         return "sending is switched off (knowledge/sending.yaml `enabled: false`); the manager turns it on"
+    if ob.pause_active(mc.norm(cfg.get("paused_until"))):
+        return f"the team pause is on until {mc.norm(cfg.get('paused_until'))} (knowledge/sending.yaml `paused_until`)"
+    return ""
+
+
+def transport_refusal(team: dict) -> str:
+    """Rules that keep test transports out of team repos and test clocks out of real sends."""
+    tt = ch.test_transport()
+    if tt and not team.get("sandbox"):
+        return (f"test transport ({tt}) in a repo whose origin is a shared server: unset MAMA_SEND_TRANSPORT "
+                f"and MAMA_FAKEAPI (test transports work only in a sandbox repo)")
+    if not tt:
+        pinned = [k for k in ("MAMA_NOW", "MAMA_TODAY") if os.environ.get(k, "").strip()]
+        if pinned:
+            return f"a real send with a pinned clock ({', '.join(pinned)}): unset it first"
+        if not team.get("url"):
+            return "no `origin` remote: a real send needs the team repo (suppression list and pause switch)"
+    if not team.get("ok"):
+        return team.get("error") or "origin could not be read: sending blocked"
+    if ob.pause_active(team.get("paused_until", "")):
+        return f"the team pause is on until {team['paused_until']} (knowledge/sending.yaml on {team.get('ref')})"
     return ""
 
 
@@ -85,9 +123,10 @@ def window_open_now(mcfg: dict, override) -> tuple[bool, str]:
 
 
 def sent_today(root: Path, me: str) -> int:
+    """Sent today, plus today's sends whose outcome is unknown (they may have gone out)."""
     on = mc.today()
     return sum(1 for t in mc.load_touches(root) if t.get("rep") == me and mc.norm(t.get("status")) == "sent"
-               and mc.to_date(t.get("ts")) == on)
+               and mc.to_date(t.get("ts")) == on) + ob.pending_today(root, me, on)
 
 
 # ----------------------------------------------------------------------------
@@ -133,8 +172,9 @@ def msg_hash(msg: dict) -> str:
                         "|".join(msg.get("params") or []))
 
 
-def evaluate(root: Path, user: dict, cfg: dict, page: mc.Page, msg: dict, mailbox: str) -> list[dict]:
-    """All checks for one item; each {check, ok, detail}."""
+def evaluate(root: Path, user: dict, cfg: dict, page: mc.Page, msg: dict, mailbox: str,
+             team: dict | None = None) -> list[dict]:
+    """All checks for one item; each {check, ok, detail}. `team`: origin's state (send time only)."""
     m = page.meta
     channel = mc.norm(m.get("channel"))
     res, info = dc.run_checks(
@@ -156,6 +196,16 @@ def evaluate(root: Path, user: dict, cfg: dict, page: mc.Page, msg: dict, mailbo
     mcfg = dc.load_market(root, info.get("market", ""))
     ok, why = window_open_now(mcfg, user.get("send_window_override"))
     checks.append({"check": "window_now", "ok": ok, "detail": why})
+    held = ob.blocking_reason(ob.read(root, ob.key_for(mc.rel_posix(page.path, root))))
+    checks.append({"check": "outbox", "ok": not held, "detail": held or "no earlier attempt"})
+    sup = (team or {}).get("suppression")
+    if sup is not None:  # origin's list: a teammate's new opt-out counts before you pull it
+        acc_page = mc.read_page(root / "wiki" / "accounts" / f"{mc.norm(m.get('account'))}.md", root)
+        domain = mc.norm((acc_page.meta if acc_page and acc_page.meta else {}).get("domain"))
+        hit = sup.match(info.get("email") or "", domain)
+        checks.append({"check": "suppression_origin", "ok": not hit,
+                       "detail": f"suppressed_{hit[0]}: {hit[1]} (on {team.get('ref')})" if hit
+                       else f"clear on {team.get('ref')}"})
     if channel == "email":
         want = (info.get("email") or "").lower()
         got = [a.strip().lower() for a in re.findall(r"[\w.+'-]+@[\w.-]+", msg.get("to", ""))]
@@ -239,12 +289,15 @@ def preview(root: Path, user: dict, cfg: dict) -> dict:
     items = []
     for n, page in enumerate(drafts, 1):
         m = page.meta
+        held = ob.blocking_reason(ob.read(root, ob.key_for(mc.rel_posix(page.path, root))))
         try:
+            if held:  # an earlier attempt may have gone out: do not even read the mailbox draft
+                raise ch.ChannelError(held)
             msg = live_message(root, page, token)
             checks = evaluate(root, user, cfg, page, msg, mailbox)
         except ch.ChannelError as exc:
             msg, checks = {"to": mc.norm(m.get("to")), "subject": mc.norm(m.get("subject")), "body": ""}, \
-                [{"check": "fetch", "ok": False, "detail": str(exc)}]
+                [{"check": "outbox" if held else "fetch", "ok": False, "detail": str(exc)}]
         items.append({"n": n, "draft": mc.rel_posix(page.path, root), "account": mc.norm(m.get("account")),
                       "contact": mc.norm(m.get("contact")), "channel": mc.norm(m.get("channel")),
                       "step": mc.norm(m.get("step")), "to": msg.get("to", ""), "subject": msg.get("subject", ""),
@@ -292,11 +345,29 @@ def send(root: Path, user: dict, cfg: dict, pid: str, which: str) -> dict:
     if left is not None and len(wanted) > left:
         return {"ok": False, "error": f"{len(wanted)} items but only {left} left in today's quota"}
 
+    team = ob.team_state(root)
+    refusal = transport_refusal(team)
+    if refusal:
+        return {"ok": False, "error": refusal}
     need_email = any(by_n[n]["channel"] == "email" for n in wanted)
     try:
         token, mailbox = _connections(need_email)
     except ch.ChannelError as exc:
         return {"ok": False, "error": str(exc)}
+    lock = ob.SendLock(root)
+    busy = lock.acquire()
+    if busy:
+        return {"ok": False, "error": busy}
+    try:
+        results = _send_items(root, user, cfg, pid, wanted, by_n, team, token, mailbox)
+    finally:
+        lock.release()
+    return {"ok": all(r["status"] == "sent" for r in results), "preview": pid, "results": results}
+
+
+def _send_items(root: Path, user: dict, cfg: dict, pid: str, wanted: list[int], by_n: dict, team: dict,
+                token: str, mailbox: str) -> list[dict]:
+    me = user["id"]
     results = []
     for n in wanted:
         it = by_n[n]
@@ -304,40 +375,129 @@ def send(root: Path, user: dict, cfg: dict, pid: str, which: str) -> dict:
                "account": it["account"], "contact": it["contact"], "channel": it["channel"], "step": it["step"],
                "to": it["to"], "body_sha256": it["body_sha256"]}
         page = mc.read_page(root / it["draft"], root)
+        key = ob.key_for(it["draft"])
+        entry: dict = {}
         try:
             if not page or not page.meta:
                 raise ch.ChannelError("draft file missing")
             if mc.norm(page.meta.get("sent_ref")):
                 raise ch.ChannelError(f"already sent ({page.meta.get('sent_ref')})")
+            held = ob.blocking_reason(ob.read(root, key))
+            if held:
+                raise ch.ChannelError(held)
             msg = live_message(root, page, token)
             if msg_hash(msg) != it["body_sha256"]:
                 raise ch.ChannelError("changed since the preview: run --preview again and re-approve")
-            failed = [f"{c['check']}: {c['detail']}" for c in evaluate(root, user, cfg, page, msg, mailbox) if not c["ok"]]
+            failed = [f"{c['check']}: {c['detail']}" for c in evaluate(root, user, cfg, page, msg, mailbox, team)
+                      if not c["ok"]]
             if failed:
                 log_approval(root, {**row, "decision": "refused", "detail": "; ".join(failed)})
                 results.append({"n": n, "status": "refused", "detail": failed})
                 continue
+            draft = msg.get("draft")
+            if it["channel"] == "email" and draft is None:
+                # No mailbox draft yet: create it, remember its id, and only then send that draft, so a
+                # retry after an unclear outcome reuses it instead of creating a second one.
+                did = ch.gmail_create_draft(root, sender=mailbox, to=msg["to"], subject=msg["subject"],
+                                            body=msg["body"], token=token, draft_file=page.path)
+                if not ch.fake():
+                    mc.update_frontmatter(page.path, {"ref": did})
+                draft = ch.gmail_get_draft(root, did, page.path, token=token)
+            entry = ob.write(root, key, {
+                "status": "sending", "rep": me, "preview": pid, "item": n, "draft": it["draft"],
+                "account": it["account"], "contact": it["contact"], "channel": it["channel"], "step": it["step"],
+                "to": msg["to"], "subject": msg.get("subject", ""), "draft_id": (draft or {}).get("id", ""),
+                "body_sha256": it["body_sha256"], "started": mc.now_stamp()})
             if it["channel"] == "email":
-                draft = msg["draft"]
-                if draft is None:  # no mailbox draft yet: create it from the saved text, then send that
-                    did = ch.gmail_create_draft(root, sender=mailbox, to=msg["to"], subject=msg["subject"],
-                                                body=msg["body"], token=token, draft_file=page.path)
-                    draft = ch.gmail_get_draft(root, did, page.path, token=token)
-                ref = "gmail:" + ch.gmail_send_draft(draft, unsubscribe_to=mailbox, token=token)
+                ref = "gmail:" + ch.gmail_send_draft(draft, unsubscribe_to=mailbox, token=token, key=key)
             else:
                 ref = "wa:" + ch.whatsapp_send(to=msg["to"], template=msg.get("template", ""),
                                                lang=msg.get("lang", "en"), params=msg.get("params"),
-                                               text="" if msg.get("template") else msg["body"])
+                                               text="" if msg.get("template") else msg["body"], root=root)
         except ch.ChannelError as exc:
-            log_approval(root, {**row, "decision": "error" if "changed" not in str(exc) else "refused",
-                                "detail": str(exc)})
-            results.append({"n": n, "status": "refused" if "changed" in str(exc) or "already" in str(exc)
-                            else "error", "detail": [str(exc)]})
+            if entry and exc.uncertain:
+                ob.write(root, key, {**entry, "status": "uncertain", "detail": str(exc)})
+                log_approval(root, {**row, "decision": "error", "detail": f"uncertain: {exc}", "ref": f"uncertain:{key}"})
+                results.append({"n": n, "status": "uncertain", "key": key,
+                                "detail": [f"{exc}: it may have gone out. Never send it again; run "
+                                           f"`python scripts/send.py --reconcile`"]})
+                continue
+            if entry:
+                ob.write(root, key, {**entry, "status": "failed", "detail": str(exc)})
+            refused = "changed" in str(exc) or "already" in str(exc) or "send state" in str(exc)
+            log_approval(root, {**row, "decision": "refused" if refused else "error", "detail": str(exc)})
+            results.append({"n": n, "status": "refused" if refused else "error", "detail": [str(exc)]})
             continue
+        ob.write(root, key, {**entry, "status": "sent", "ref": ref})
         log_approval(root, {**row, "decision": "sent", "detail": "approved by the rep", "ref": ref})
         record_sent(root, user, page, ref)
         results.append({"n": n, "status": "sent", "ref": ref, "account": it["account"], "channel": it["channel"]})
-    return {"ok": all(r["status"] == "sent" for r in results), "preview": pid, "results": results}
+    return results
+
+
+def reconcile(root: Path, user: dict, mark: str = "", mark_as: str = "") -> dict:
+    """Settle `sending`/`uncertain` journal entries of this rep (see the module docstring)."""
+    me = user["id"]
+    todo = [e for e in ob.entries(root) if e.get("rep") == me and e.get("status") in ("sending", "uncertain", "sent")]
+    if mark:
+        e = next((x for x in todo if x.get("key") == mark), None)
+        if not e or e.get("status") == "sent":
+            return {"ok": False, "error": f"no uncertain send {mark} of yours"}
+        if mark_as not in ("sent", "not_sent"):
+            return {"ok": False, "error": "--as must be sent or not_sent"}
+        return {"ok": True, "results": [_settle(root, user, e, mark_as, "", "marked by the rep")]}
+    out = []
+    token = ""
+    for e in todo:
+        page = mc.read_page(root / e.get("draft", ""), root)
+        if e.get("status") == "sent":
+            if page and page.meta and not mc.norm(page.meta.get("sent_ref")):  # crashed before recording
+                record_sent(root, user, page, e.get("ref", ""))
+                out.append({"key": e["key"], "status": "sent", "detail": "recorded a send the journal already had"})
+            continue
+        if e.get("channel") != "email" or ch.fake():
+            out.append({"key": e["key"], "status": e["status"], "to": e.get("to"), "detail":
+                        "cannot be checked automatically: ask the rep, then "
+                        f"`python scripts/send.py --reconcile --mark {e['key']} --as sent|not_sent`"})
+            continue
+        try:
+            if not token:
+                token = ch.gmail_access_token()
+            if e.get("draft_id") and ch.gmail_draft_exists(e["draft_id"], token=token):
+                out.append(_settle(root, user, e, "not_sent", "", "the Gmail draft is still in the mailbox"))
+                continue
+            after = str(e.get("started", ""))[:10].replace("-", "/")
+            found = ch.gmail_find_sent(to=e.get("to", ""), after=after, key=e["key"], token=token)
+        except ch.ChannelError as exc:
+            out.append({"key": e["key"], "status": e["status"], "detail": f"not checked: {exc}"})
+            continue
+        if found["match"]:
+            out.append(_settle(root, user, e, "sent", "gmail:" + found["match"], "found in Sent with our key"))
+        elif not found["candidates"]:
+            out.append(_settle(root, user, e, "not_sent", "", "draft gone and nothing in Sent"))
+        else:
+            ob.write(root, e["key"], {**e, "status": "uncertain"})
+            out.append({"key": e["key"], "status": "uncertain", "to": e.get("to"), "detail":
+                        f"{found['candidates']} message(s) in Sent without our key: the rep decides with "
+                        f"`--reconcile --mark {e['key']} --as sent|not_sent`"})
+    return {"ok": True, "results": out}
+
+
+def _settle(root: Path, user: dict, e: dict, status: str, ref: str, why: str) -> dict:
+    page = mc.read_page(root / e.get("draft", ""), root)
+    ref = ref or (f"{'gmail' if e.get('channel') == 'email' else 'wa'}:reconciled-{e['key']}" if status == "sent" else "")
+    if status == "sent":
+        ob.write(root, e["key"], {**e, "status": "sent", "ref": ref, "detail": why})
+        if page and page.meta and not mc.norm(page.meta.get("sent_ref")):
+            record_sent(root, user, page, ref)
+    else:
+        ob.write(root, e["key"], {**e, "status": "not_sent", "detail": why})
+    log_approval(root, {"ts": mc.now_stamp(), "rep": user["id"], "preview": e.get("preview", ""), "item": e.get("item", ""),
+                        "draft": e.get("draft", ""), "account": e.get("account", ""), "contact": e.get("contact", ""),
+                        "channel": e.get("channel", ""), "step": e.get("step", ""), "to": e.get("to", ""),
+                        "body_sha256": e.get("body_sha256", ""), "decision": "sent" if status == "sent" else "refused",
+                        "detail": f"reconciled: {status} ({why})", "ref": ref})
+    return {"key": e["key"], "status": status, "ref": ref, "detail": why}
 
 
 def _print_preview(p: dict) -> None:
@@ -367,6 +527,10 @@ def main(argv: list[str] | None = None) -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--preview", action="store_true", help="read-only: list pending drafts with all checks")
     g.add_argument("--send", metavar="PREVIEW_ID", help="send approved items from that preview")
+    g.add_argument("--reconcile", action="store_true", help="settle sends whose outcome is unknown")
+    ap.add_argument("--mark", default="", help="with --reconcile: the outbox key (sm-...) the rep checked by hand")
+    ap.add_argument("--as", dest="mark_as", default="", choices=("", "sent", "not_sent"),
+                    help="with --mark: what the rep found")
     ap.add_argument("--items", default="", help="with --send: item numbers (1,3) or 'all'")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -384,6 +548,19 @@ def main(argv: list[str] | None = None) -> int:
         p = preview(root, user, cfg)
         print(json.dumps(p, indent=2, ensure_ascii=False)) if args.json else _print_preview(p)
         return 0
+    if args.reconcile:
+        if not user:
+            print("unknown user: run mama-setup")
+            return 1
+        out = reconcile(root, user, args.mark, args.mark_as)
+        if args.json:
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+        elif out.get("error"):
+            print(f"Not reconciled: {out['error']}")
+        else:
+            for r_ in out["results"] or [{"key": "-", "status": "nothing to reconcile", "detail": ""}]:
+                print(f"{r_['key']} · {r_['status']}" + (f" · {r_['detail']}" if r_.get("detail") else ""))
+        return 0 if out.get("ok") else 1
     refusal = global_refusal(root, user, cfg)
     if refusal:
         out = {"ok": False, "error": refusal}
@@ -398,6 +575,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         for r in out["results"]:
             print(f"[{r['n']}] {r['status']}" + (f" · {r['ref']}" if r.get("ref") else "")
+                  + (f" · key {r['key']}" if r.get("key") else "")
                   + ("" if r["status"] == "sent" else " · " + "; ".join(r["detail"])))
     return 0 if out.get("ok") else 1
 

@@ -1206,7 +1206,9 @@ def t_send(r: Runner) -> None:
         mc.update_frontmatter(hl, {"stage": "researched", "recommended": ["it-care"]})
         for folder in ("drafts", "outbox"):
             for f in (root / "log" / folder).glob("*"):
-                if f.name != ".gitkeep":
+                if f.is_dir():
+                    shutil.rmtree(f)
+                elif f.name != ".gitkeep":
                     f.unlink()
         (root / "log" / "approvals.csv").unlink(missing_ok=True)
 
@@ -1409,6 +1411,265 @@ def t_send(r: Runner) -> None:
         mc.write_text(root / "log" / "touches.csv", orig[root / "log" / "touches.csv"])
         (root / "wiki" / "responses" / "patterns" / "first-test.md").unlink(missing_ok=True)
         draft.unlink(missing_ok=True)
+
+
+def t_outbox(r: Runner) -> None:
+    """At most once (outbox.py) on the local fake API (fakeapi.py); team state read from origin (Phase 1)."""
+    import channels as ch_
+    import fakeapi
+    import outbox as ob_
+    root = r.root
+    hl = root / "wiki" / "accounts" / "harbourlight-foods.md"
+    keep = [hl, root / "wiki" / "contacts" / "rachel-goh-harbourlight-foods.md", root / "wiki" / "suppression.csv",
+            root / "log" / "touches.csv", root / "reps" / "mei.md", root / "knowledge" / "sending.yaml",
+            root / "wiki" / "log.md"]
+    orig = {p: mc.read_text(p) for p in keep if p.is_file()}
+    cfg_dir = root.parent / "mama-config-fakeapi"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "google-oauth-client.json").write_text('{"installed": {"client_id": "c", "client_secret": "s"}}',
+                                                       encoding="utf-8")
+    (cfg_dir / "gmail.json").write_text(json.dumps({"refresh_token": "r", "email": MEI}), encoding="utf-8")
+    mc.write_text(root / "wiki" / "responses" / "patterns" / "first-test.md", PATTERN_OK)
+    draft = root / "draft-outbox.txt"
+    server, state, base = fakeapi.start(MEI)
+    _, url0, _ = r.git("remote", "get-url", "origin")
+    url0 = url0.strip()
+    teammate = root.parent / "outbox-teammate"
+
+    def env(**extra) -> dict:
+        e = {"MAMA_FAKEAPI": base, "MAMA_NOW": "2026-11-03 10:00", "MAMA_CONFIG_DIR": str(cfg_dir)}
+        e.update(extra)
+        return r.env(MEI, **{k: v for k, v in e.items() if v is not None})
+
+    def sp(script: str, *args: str, **extra) -> tuple[int, str]:
+        e = env(**extra)
+        for k in [k for k, v in extra.items() if v is None]:
+            e.pop(k, None)
+        proc = subprocess.run([sys.executable, str(root / "scripts" / script), *args], cwd=str(root),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", env=e, timeout=300)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def preview(**kw) -> dict:
+        return _json(sp("send.py", "--preview", "--json", **kw)[1])
+
+    def send(pid: str, **kw) -> tuple[int, dict]:
+        code, out = sp("send.py", "--send", pid, "--items", "all", "--json", **kw)
+        return code, _json(out)
+
+    def control(scenario: str) -> None:
+        state.scenario = scenario
+
+    def reset() -> None:
+        for p_, t in orig.items():
+            mc.write_text(p_, t)
+        lines = orig[root / "log" / "touches.csv"].splitlines(keepends=True)
+        mc.write_text(root / "log" / "touches.csv", "".join(ln for ln in lines if "harbourlight-foods" not in ln))
+        mc.update_frontmatter(hl, {"stage": "researched", "recommended": ["it-care"]})
+        for folder in ("drafts", "outbox"):
+            for f in (root / "log" / folder).glob("*"):
+                if f.is_dir():
+                    shutil.rmtree(f)
+                elif f.name != ".gitkeep":
+                    f.unlink()
+        (root / "log" / "approvals.csv").unlink(missing_ok=True)
+        mc.write_text(root / "knowledge" / "sending.yaml",
+                      "enabled: true\nchannels: {email: true, whatsapp: true}\nmax_per_run: 25\n")
+        mc.write_text(draft, DRAFT_OK)
+        code, out = sp("draft_check.py", "--account", "harbourlight-foods", "--contact",
+                       "rachel-goh-harbourlight-foods", "--step", "first", "--pattern", "first-test", "--products",
+                       "it-care", "--subject", "Your Tampines kitchen", "--file", str(draft), "--save")
+        if code != 0:
+            raise RuntimeError(f"draft_check failed: {out[:500]}")
+        state.sent.clear()
+        state.drafts.clear()
+        control("ok")
+
+    def journal() -> list[dict]:
+        return ob_.entries(root)
+
+    def git_t(*args: str) -> tuple[int, str, str]:
+        return mc.run_git(list(args), cwd=teammate, timeout=60)
+
+    try:
+        if not url0:  # no remote yet: give the repo a local origin, like a team repo
+            remote = root.parent / "outbox-remote.git"
+            mc.run_git(["clone", "-q", "--bare", str(root), str(remote)], cwd=root.parent)
+            r.git("remote", "add", "origin", str(remote))
+            r.git("fetch", "-q", "origin")
+        _, origin_url, _ = r.git("remote", "get-url", "origin")
+        origin_url = origin_url.strip()
+
+        # 1. Accepted, then the connection drops: exactly one message out, state uncertain, never resent.
+        reset()
+        p = preview()
+        control("accept-then-timeout")
+        code, d = send(p.get("id", "x"))
+        res = (d.get("results") or [{}])[0]
+        j = journal()
+        r.record("outbox: accept-then-timeout -> uncertain, one message received",
+                 res.get("status") == "uncertain" and len(state.sent) == 1 and [e["status"] for e in j] == ["uncertain"]
+                 and "never send it again" in json.dumps(d).lower(), f"{d} sent={len(state.sent)} journal={j}")
+        control("ok")
+        p2 = preview()
+        it = (p2.get("items") or [{}])[0]
+        code, d2 = send(p2.get("id", "x"))
+        r.record("outbox: uncertain item is BLOCKED in the next preview and a new --send is refused",
+                 not it.get("ok") and "outbox" in " ".join(it.get("problems", [])) and code == 1
+                 and len(state.sent) == 1, f"{it.get('problems')} {d2} sent={len(state.sent)}")
+        r.record("outbox: the uncertain send counts in today's quota",
+                 p2.get("quota_left") == p.get("quota_left", 0) - 1, f"{p.get('quota_left')} -> {p2.get('quota_left')}")
+        heads = state.sent[0]["headers"] if state.sent else {}
+        r.record("outbox: the sent message carries X-Sales-Mama-Key and List-Unsubscribe",
+                 heads.get("X-Sales-Mama-Key") == j[0]["key"] and "List-Unsubscribe" in heads, str(heads)[:300])
+        code, out = sp("send.py", "--reconcile", "--json")
+        rec = (_json(out).get("results") or [{}])[0]
+        sent_rows = [t for t in mc.load_touches(root) if "harbourlight" in t.get("account", "")
+                     and t.get("status") == "sent"]
+        r.record("outbox: --reconcile finds it in Sent by its key -> sent, one sent touch",
+                 rec.get("status") == "sent" and len(sent_rows) == 1 and sent_rows[0]["ref"] == "gmail:" + state.sent[0]["id"],
+                 f"{rec} touches={sent_rows}")
+
+        # 2. A clear refusal (429): nothing out, the item may be retried and reuses the same draft.
+        reset()
+        p = preview()
+        control("reject-429")
+        code, d = send(p.get("id", "x"))
+        res = (d.get("results") or [{}])[0]
+        drafts_after_429 = set(state.drafts)
+        r.record("outbox: HTTP 429 -> error, nothing sent, journal failed (retry allowed)",
+                 res.get("status") == "error" and not state.sent and [e["status"] for e in journal()] == ["failed"],
+                 f"{d} {journal()}")
+        control("ok")
+        # Simulate a crash right before the POST (journal says `sending`): reconcile sees the draft still there.
+        e = journal()[0]
+        ob_.write(root, e["key"], {**e, "status": "sending"})
+        code, out = sp("send.py", "--reconcile", "--json")
+        rec = (_json(out).get("results") or [{}])[0]
+        r.record("outbox: --reconcile with the Gmail draft still in the mailbox -> not_sent",
+                 rec.get("status") == "not_sent", str(rec))
+        p = preview()
+        code, d = send(p.get("id", "x"))
+        res = (d.get("results") or [{}])[0]
+        r.record("outbox: the retry sends the SAME Gmail draft (no second draft), one message",
+                 res.get("status") == "sent" and len(state.sent) == 1 and len(drafts_after_429) == 1
+                 and not state.drafts, f"{d} drafts={drafts_after_429} sent={len(state.sent)}")
+
+        # 3. Two --send at once on the same preview: one message.
+        reset()
+        p = preview()
+        procs = [subprocess.Popen([sys.executable, str(root / "scripts" / "send.py"), "--send", p.get("id", "x"),
+                                   "--items", "all", "--json"], cwd=str(root), env=env(), stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+                 for _ in range(2)]
+        outs = [pr.communicate(timeout=300)[0] for pr in procs]
+        r.record("outbox: two --send in parallel -> exactly one message", len(state.sent) == 1,
+                 f"sent={len(state.sent)} " + " | ".join(o[-200:] for o in outs))
+
+        # 4. Team state: a teammate's opt-out on origin blocks this rep's send before any pull.
+        # Its own remote, so later tests never see these commits.
+        reset()
+        team_remote = root.parent / "outbox-team.git"
+        mc.run_git(["clone", "-q", "--bare", origin_url, str(team_remote)], cwd=root.parent)
+        r.git("remote", "set-url", "origin", str(team_remote))
+        r.git("fetch", "-q", "origin")
+        origin_url = str(team_remote)
+        mc.run_git(["clone", "-q", origin_url, str(teammate)], cwd=root.parent)
+        for k, v in (("user.name", "Teammate"), ("user.email", ARUN), ("commit.gpgsign", "false")):
+            git_t("config", k, v)
+        sup_t = teammate / "wiki" / "suppression.csv"
+        sup_before = mc.read_text(sup_t)
+        proc = subprocess.run([sys.executable, str(teammate / "scripts" / "suppress.py"), "--email",
+                               "rachel@harbourlightfoods.example"], cwd=str(teammate), capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", env=r.env(ARUN, MAMA_ROOT=str(teammate)), timeout=300)
+        shared = (_json(proc.stdout) or {}).get("shared")
+        r.record("team: suppress.py pushes the opt-out to origin at once", shared == "pushed", proc.stdout + proc.stderr)
+        (root / "log" / "outbox" / "origin-read.json").unlink(missing_ok=True)
+        p = preview()
+        code, d = send(p.get("id", "x"), MAMA_FAKEAPI=None, MAMA_SEND_TRANSPORT="fake")
+        res = (d.get("results") or [{}])[0]
+        r.record("team: opt-out pushed by a teammate -> --send refused (suppression_origin), no pull needed",
+                 res.get("status") == "refused" and "suppression_origin" in json.dumps(res) and not state.sent,
+                 str(d)[:500])
+        mc.write_text(sup_t, sup_before)
+        sy = teammate / "knowledge" / "sending.yaml"
+        sy_before = mc.read_text(sy)
+        mc.write_text(sy, sy_before.rstrip("\n") + "\npaused_until: 2099-01-01\n")
+        git_t("commit", "-qam", "manager: team pause")
+        git_t("push", "-q", "origin", "HEAD")
+        (root / "log" / "outbox" / "origin-read.json").unlink(missing_ok=True)
+        p = preview()
+        code, d = send(p.get("id", "x"), MAMA_FAKEAPI=None, MAMA_SEND_TRANSPORT="fake")
+        r.record("team: paused_until on origin -> every send refused", code == 1 and "team pause" in d.get("error", ""),
+                 str(d))
+        mc.write_text(sy, sy_before)
+        git_t("commit", "-qam", "manager: pause off")
+        git_t("push", "-q", "origin", "HEAD")
+        r.git("remote", "set-url", "origin", str(root.parent / "no-such-remote.git"))
+        (root / "log" / "outbox" / "origin-read.json").unlink(missing_ok=True)
+        code, d = send(p.get("id", "x"), MAMA_FAKEAPI=None, MAMA_SEND_TRANSPORT="fake")
+        r.record("team: origin unreachable and not read in 10 minutes -> offline, sending blocked",
+                 code == 1 and "offline" in d.get("error", ""), str(d))
+        r.git("remote", "set-url", "origin", "https://git.example.invalid/team/sales.git")
+        code, d = send(p.get("id", "x"), MAMA_FAKEAPI=None, MAMA_SEND_TRANSPORT="fake")
+        r.record("sandbox: fake transport with a shared-server origin -> refused",
+                 code == 1 and "test transport" in d.get("error", ""), str(d))
+        r.git("remote", "set-url", "origin", origin_url)
+        code, d = send(p.get("id", "x"), MAMA_FAKEAPI=None)
+        r.record("sandbox: real transport with a pinned clock -> refused",
+                 code == 1 and "pinned clock" in d.get("error", ""), str(d))
+        code, d = send(p.get("id", "x"), MAMA_FAKEAPI="http://203.0.113.9:80")
+        r.record("sandbox: MAMA_FAKEAPI on another host -> refused, nothing sent",
+                 code == 1 and "127.0.0.1" in json.dumps(d) and not state.sent, str(d))
+
+        # 5. Graph API version from knowledge/sending.yaml (default v24.0).
+        old = os.environ.get("MAMA_FAKEAPI")
+        os.environ["MAMA_FAKEAPI"] = base
+        try:
+            sy_root = root / "knowledge" / "sending.yaml"
+            v_default = ch_.graph_version(root)
+            mc.write_text(sy_root, "enabled: true\nwhatsapp: {graph_version: v25.0}\n")
+            state.graph_versions.clear()
+            ch_._http("GET", f"{ch_.graph_url(root)}/123", token="t")
+            mc.write_text(sy_root, "enabled: true\nwhatsapp: {graph_version: v21}\n")
+            try:
+                ch_.graph_version(root)
+                bad = "accepted"
+            except ch_.ChannelError as exc:
+                bad = str(exc)
+        finally:
+            if old is None:
+                os.environ.pop("MAMA_FAKEAPI", None)
+            else:
+                os.environ["MAMA_FAKEAPI"] = old
+        r.record("graph: default v24.0; sending.yaml graph_version is used; a malformed one is refused",
+                 v_default == "v24.0" and state.graph_versions == ["v25.0"] and "not like v24.0" in bad
+                 and not ch_.graph_version_ok("v21.0") and ch_.graph_version_ok("v24.0"),
+                 f"{v_default} {state.graph_versions} {bad}")
+    finally:
+        server.shutdown()
+        if url0:
+            r.git("remote", "set-url", "origin", url0)
+            r.git("fetch", "-q", "origin")
+        else:
+            r.git("remote", "remove", "origin")
+        reset_ok = True
+        try:
+            for p_, t in orig.items():
+                mc.write_text(p_, t)
+            for folder in ("drafts", "outbox"):
+                for f in (root / "log" / folder).glob("*"):
+                    if f.is_dir():
+                        shutil.rmtree(f)
+                    elif f.name != ".gitkeep":
+                        f.unlink()
+            (root / "log" / "approvals.csv").unlink(missing_ok=True)
+        except OSError:
+            reset_ok = False
+        (root / "wiki" / "responses" / "patterns" / "first-test.md").unlink(missing_ok=True)
+        draft.unlink(missing_ok=True)
+        shutil.rmtree(teammate, ignore_errors=True)
+        if not reset_ok:
+            r.record("outbox: cleanup", False, "could not restore the demo files")
 
 
 def _tg_run(r: "Runner", script: Path, *args: str, email: str | None = None, **extra) -> tuple[int, str]:
@@ -1992,14 +2253,14 @@ def t_suppress(r: Runner) -> None:
     sup = r.root / "wiki" / "suppression.csv"
     orig = {p: mc.read_text(p) for p in (con, hl, sup)}
     try:
-        code, out, err = r.py("suppress.py", "--email", "Rachel@HarbourlightFoods.example", email=MEI)
+        code, out, err = r.py("suppress.py", "--email", "Rachel@HarbourlightFoods.example", "--no-share", email=MEI)
         d = _json(out)
         rows = [x for x in mc.read_csv(sup) if x["value"] == "rachel@harbourlightfoods.example"]
         ok = code == 0 and d.get("added") and len(rows) == 1 and rows[0]["added_by"] == "mei" \
             and mc.read_page(con, r.root).meta.get("status") == "do_not_contact" \
             and mc.read_page(hl, r.root).meta.get("stage") == "do_not_contact"
         r.record("suppress: unsubscribe -> csv row, contact + account stopped", ok, str(d), out + err)
-        code, out, _ = r.py("suppress.py", "--email", "rachel@harbourlightfoods.example", email=MEI)
+        code, out, _ = r.py("suppress.py", "--email", "rachel@harbourlightfoods.example", "--no-share", email=MEI)
         rows = [x for x in mc.read_csv(sup) if x["value"] == "rachel@harbourlightfoods.example"]
         r.record("suppress: idempotent", code == 0 and not _json(out).get("added") and len(rows) == 1)
         mc.write_text(r.root / "draft.txt", DRAFT_OK)
@@ -2891,7 +3152,10 @@ def main(argv: list[str] | None = None) -> int:
                                              "in a temporary copy of the repo.")
     ap.add_argument("--keep", action="store_true", help="keep the temp folder")
     ap.add_argument("-v", "--verbose", action="store_true", help="print output of failing steps")
+    ap.add_argument("--only", default="", help="comma-separated test names to run (e.g. t_sync,t_send); "
+                                               "for quick iteration, never for a gate")
     args = ap.parse_args(argv)
+    only = {x.strip() for x in args.only.split(",") if x.strip()}
     mc.setup_stdout()
     if mc.yaml is None:
         print(mc.YAML_MISSING)
@@ -2904,8 +3168,10 @@ def main(argv: list[str] | None = None) -> int:
         setup(src, root)
         sys.path.insert(0, str(root / "scripts"))
         for test in (t_help, t_no_presentation, t_frontmatter, t_guard, t_lint, t_lint_secrets, t_find, t_index, t_books, t_session,
-                     t_sync, t_skills, t_ingest, t_fetch, t_resolve, t_score, t_recommend, t_eval, t_eval_suites, t_draft_check, t_send, t_rep_digest, t_telegram, t_telegram_demo, t_company_check, t_company_analytics, t_classify, t_suppress, t_unsub_multilingual, t_suppression_spec, t_claim, t_claim_race, t_allocate,
+                     t_sync, t_skills, t_ingest, t_fetch, t_resolve, t_score, t_recommend, t_eval, t_eval_suites, t_draft_check, t_send, t_outbox, t_rep_digest, t_telegram, t_telegram_demo, t_company_check, t_company_analytics, t_classify, t_suppress, t_unsub_multilingual, t_suppression_spec, t_claim, t_claim_race, t_allocate,
                      t_weekly, t_crm_update, t_appointments, t_busy, t_doctor, t_hooks):
+            if only and test.__name__ not in only:
+                continue
             try:
                 test(runner)
             except Exception as exc:  # noqa: BLE001

@@ -104,18 +104,20 @@ __pycache__/
   },
   "hooks": {
     "SessionStart": [
-      { "hooks": [ { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/session_start.py\"" } ] }
+      { "hooks": [ { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/py.sh\" \"$CLAUDE_PROJECT_DIR/scripts/session_start.py\"" } ] }
     ],
     "PreToolUse": [
       { "matcher": "Edit|Write|MultiEdit|NotebookEdit",
-        "hooks": [ { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/guard.py\"" } ] }
+        "hooks": [ { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/py.sh\" \"$CLAUDE_PROJECT_DIR/scripts/guard.py\"",
+                     "onFailure": "block" } ] }
     ],
     "Stop": [
-      { "hooks": [ { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/sync.py\" --quiet" } ] }
+      { "hooks": [ { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/py.sh\" \"$CLAUDE_PROJECT_DIR/scripts/sync.py\" --quiet" } ] }
     ]
   }
 }
 ```
+> Hooks run through `.claude/hooks/py.sh`, which tries `python3`, `python` and `py -3` and skips the Windows Store stub. The write guard has `"onFailure": "block"` (Claude Code 2.1.295 or later): if it cannot start, the write is **blocked**, not allowed. So on Windows install **Git for Windows** (it provides `sh`): without it every edit is blocked. `python scripts/doctor.py --preflight` checks all of this.
 > In Phase 4, add the email server's **send** tool(s) to `permissions.deny` using the exact names it exposes (`mcp__<server>__<tool>`). List the server's tools first and confirm the names.
 
 `.mcp.json` → `{ "mcpServers": {} }` (filled in Phase 4; auth is per user)

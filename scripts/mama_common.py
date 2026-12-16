@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import io
 import os
 import re
 import subprocess
@@ -279,37 +280,45 @@ class Suppression:
 
 def load_suppression(root: Path) -> Suppression:
     """The suppression list, or a Suppression with `error` set: never a silent empty list."""
-    path = root / SUPPRESSION_FILE
-    rows: list[dict[str, str]] = []
     try:
-        with open(path, "r", encoding="utf-8-sig", newline="") as fh:
-            reader = csv.reader(fh, strict=True)
-            header = [h.strip().lower() for h in next(reader, [])]
-            if "value" not in header:
-                return Suppression([], f"{SUPPRESSION_FILE} has no `value` column (expected {SUPPRESSION_HEADER})")
-            if "" in header:
-                return Suppression([], f"{SUPPRESSION_FILE} has an unnamed column (expected {SUPPRESSION_HEADER})")
-            dup = sorted({h for h in header if header.count(h) > 1})
-            if dup:
-                return Suppression([], f"{SUPPRESSION_FILE} has duplicate columns: {', '.join(dup)}")
-            for cells in reader:
-                if not any(c.strip() for c in cells):
-                    continue  # blank line
-                if len(cells) != len(header):
-                    return Suppression([], f"{SUPPRESSION_FILE} line {reader.line_num} has {len(cells)} fields, "
-                                           f"expected {len(header)} ({','.join(header)})")
-                row = {h: c.strip() for h, c in zip(header, cells)}
-                if not row.get("value", "").lstrip("@").strip():
-                    return Suppression([], f"{SUPPRESSION_FILE} line {reader.line_num} has no value")
-                kind = row.get("type", "").lower()
-                if kind and kind not in SUPPRESSION_TYPES:
-                    return Suppression([], f"{SUPPRESSION_FILE} line {reader.line_num} has unknown type "
-                                           f"`{row.get('type')}` (use email or domain)")
-                rows.append(row)
+        with open(root / SUPPRESSION_FILE, "r", encoding="utf-8-sig", newline="") as fh:
+            text = fh.read()
     except FileNotFoundError:
         return Suppression([], f"{SUPPRESSION_FILE} is missing")
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:  # permissions, a directory, bad bytes, bad quoting
+    except (OSError, UnicodeDecodeError) as exc:  # permissions, a directory, bad bytes
         return Suppression([], f"{SUPPRESSION_FILE} is unreadable ({type(exc).__name__}: {exc})")
+    return parse_suppression(text)
+
+
+def parse_suppression(text: str, label: str = SUPPRESSION_FILE) -> Suppression:
+    """Parse suppression.csv text strictly (load_suppression's rules); also used for origin's copy."""
+    rows: list[dict[str, str]] = []
+    try:
+        reader = csv.reader(io.StringIO(text.lstrip("\ufeff"), newline=""), strict=True)
+        header = [h.strip().lower() for h in next(reader, [])]
+        if "value" not in header:
+            return Suppression([], f"{label} has no `value` column (expected {SUPPRESSION_HEADER})")
+        if "" in header:
+            return Suppression([], f"{label} has an unnamed column (expected {SUPPRESSION_HEADER})")
+        dup = sorted({h for h in header if header.count(h) > 1})
+        if dup:
+            return Suppression([], f"{label} has duplicate columns: {', '.join(dup)}")
+        for cells in reader:
+            if not any(c.strip() for c in cells):
+                continue  # blank line
+            if len(cells) != len(header):
+                return Suppression([], f"{label} line {reader.line_num} has {len(cells)} fields, "
+                                       f"expected {len(header)} ({','.join(header)})")
+            row = {h: c.strip() for h, c in zip(header, cells)}
+            if not row.get("value", "").lstrip("@").strip():
+                return Suppression([], f"{label} line {reader.line_num} has no value")
+            kind = row.get("type", "").lower()
+            if kind and kind not in SUPPRESSION_TYPES:
+                return Suppression([], f"{label} line {reader.line_num} has unknown type "
+                                       f"`{row.get('type')}` (use email or domain)")
+            rows.append(row)
+    except csv.Error as exc:  # bad quoting
+        return Suppression([], f"{label} is unreadable ({type(exc).__name__}: {exc})")
     return Suppression(rows)
 
 

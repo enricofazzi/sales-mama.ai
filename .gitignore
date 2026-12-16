@@ -16,3 +16,7 @@ company-check/data/
 docs/assets/film/**/*.mp4
 docs/assets/film/**/*.wav
 docs/assets/film/**/.DS_Store
+
+# Previews and the send journal hold message text: they stay on the rep's machine (decision D8)
+log/outbox/*
+!log/outbox/.gitkeep
