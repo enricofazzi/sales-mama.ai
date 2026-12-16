@@ -333,9 +333,11 @@ Codex reads `AGENTS.md` and `.agents/skills/` (`$mama-day`). It has no hooks or 
 
 ```bash
 python3 scripts/selftest.py   # all checks pass
-python3 scripts/eval.py       # 15 pass · 0 fail · 8 pending
+python3 scripts/eval.py       # both suites; --suite regression is the code gate
 python3 scripts/lint.py       # 0 errors
 ```
+
+`eval.py` has two gates. `--suite regression` checks only frozen fixtures (`evals/`, golden accounts on their `as_of` date) and blocks code CI. `--suite data` checks the team's live `wiki/` and `log/` and only warns (exit 0; `--strict` exits 1). With no `--suite` both run and any FAIL exits 1, as before.
 
 Every pilot mistake becomes a failing eval case before it is fixed.
 

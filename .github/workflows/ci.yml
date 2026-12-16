@@ -25,8 +25,13 @@ jobs:
         run: python scripts/selftest.py -v
       - name: Wiki lint
         run: python scripts/lint.py
-      - name: Eval gate
-        run: python scripts/eval.py
+      - name: Eval gate (regression suite, frozen fixtures, blocks)
+        run: python scripts/eval.py --suite regression
+      # The team's live wiki/ and log/ are reported, not gated: the data suite prints a WARN
+      # (and a ::warning annotation) and exits 0, so broken team data never fails a code PR.
+      # Use `--suite data --strict` in a nightly or weekly job to make it blocking there.
+      - name: Data health (data suite, warn only)
+        run: python scripts/eval.py --suite data
       - name: Skills mirror in sync
         run: python scripts/sync_skills.py --check
   benchmark:

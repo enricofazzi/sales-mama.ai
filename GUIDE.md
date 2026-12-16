@@ -128,7 +128,7 @@ For each phase:
 1. Open the repo in Claude Code and switch to **plan mode**.
 2. Paste the prompt and review the plan.
 3. Let it build.
-4. Run `python3 scripts/selftest.py` and (from Phase 1) `python3 scripts/eval.py`.
+4. Run `python3 scripts/selftest.py` and (from Phase 1) `python3 scripts/eval.py` (both suites; CI runs `--suite regression`, see `evals/README.md`).
 5. Merge when the "done when" gate in PLAN.md §17 passes.
 
 Pilot in **Singapore** first (§8).

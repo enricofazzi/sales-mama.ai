@@ -29,7 +29,7 @@ description: Ingest new files from raw/ (CRM exports, lead lists, call notes) in
 4. `raw/lists/` (manager only; LinkedIn exports are allowed here, rule 12): dedupe as above, then create `stage: new` pages with `source: list`, and contacts from `templates/contact.md` with business details only (rule 8). Skip rows whose email or domain is in `wiki/suppression.csv`.
 5. `raw/notes/`: find the account from the file name or text; check I own it (or I'm the manager). Add dated facts to the right sections with a `[notes](raw/notes/<file>)` link. For meeting outcomes, suggest mama-handover instead.
 6. Score: `python3 scripts/score.py` (all accounts after a CRM import; `--id <id>` for notes).
-7. Rebuild and check: `python3 scripts/build_index.py`, `python3 scripts/lint.py`, then `python3 scripts/eval.py` (the "cited" check must stay at 100%). Fix what you may; report the rest.
+7. Rebuild and check: `python3 scripts/build_index.py`, `python3 scripts/lint.py`, then `python3 scripts/eval.py --suite data` (live data health; it warns and exits 0, so read the report: the "cited" check must stay at 100%). Fix what you may; report the rest.
 
 ## Never
 - Edit or delete anything in `raw/` (raw is immutable).

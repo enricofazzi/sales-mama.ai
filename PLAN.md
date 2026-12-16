@@ -525,7 +525,7 @@ Rules that apply in every market:
 | Score calibration after 4+ weeks: tier A meeting rate vs tier C | ≥ 2× |
 | Draft quality (LLM-judge rubric) | ≥ 4/5 |
 
-`python3 scripts/eval.py` runs after every phase and any change to AGENTS.md, a skill or `knowledge/`.
+`python3 scripts/eval.py` runs after every phase and any change to AGENTS.md, a skill or `knowledge/`. It has two gates: `--suite regression` (frozen fixtures and golden accounts on their `as_of` date, blocks code CI; golden recommendations must match 100%) and `--suite data` (the live wiki and logs, warns; the ≥ 80% row above is the live pages). Without `--suite` both run and any FAIL exits 1.
 
 ---
 
