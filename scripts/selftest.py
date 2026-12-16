@@ -506,7 +506,7 @@ def t_sync(r: Runner) -> None:
              and bool(mc.git_upstream(root)), f"exit {code}", out + err)
 
     other = tmp / "teammate"
-    mc.run_git(["clone", "-q", str(remote), str(other)], cwd=tmp)
+    mc.run_git(["clone", "-q", "-c", "core.autocrlf=false", str(remote), str(other)], cwd=tmp)
     for k, v in (("user.name", "Teammate"), ("user.email", "arun@example.com"),
                  ("commit.gpgsign", "false")):
         mc.run_git(["config", k, v], cwd=other)
@@ -1493,7 +1493,7 @@ def t_outbox(r: Runner) -> None:
     try:
         if not url0:  # no remote yet: give the repo a local origin, like a team repo
             remote = root.parent / "outbox-remote.git"
-            mc.run_git(["clone", "-q", "--bare", str(root), str(remote)], cwd=root.parent)
+            mc.run_git(["clone", "-q", "-c", "core.autocrlf=false", "--bare", str(root), str(remote)], cwd=root.parent)
             r.git("remote", "add", "origin", str(remote))
             r.git("fetch", "-q", "origin")
         _, origin_url, _ = r.git("remote", "get-url", "origin")
@@ -1594,11 +1594,11 @@ def t_outbox(r: Runner) -> None:
         # Its own remote, so later tests never see these commits.
         reset()
         team_remote = root.parent / "outbox-team.git"
-        mc.run_git(["clone", "-q", "--bare", origin_url, str(team_remote)], cwd=root.parent)
+        mc.run_git(["clone", "-q", "-c", "core.autocrlf=false", "--bare", origin_url, str(team_remote)], cwd=root.parent)
         r.git("remote", "set-url", "origin", str(team_remote))
         r.git("fetch", "-q", "origin")
         origin_url = str(team_remote)
-        mc.run_git(["clone", "-q", origin_url, str(teammate)], cwd=root.parent)
+        mc.run_git(["clone", "-q", "-c", "core.autocrlf=false", origin_url, str(teammate)], cwd=root.parent)
         for k, v in (("user.name", "Teammate"), ("user.email", ARUN), ("commit.gpgsign", "false")):
             git_t("config", k, v)
         sup_t = teammate / "wiki" / "suppression.csv"
@@ -1845,7 +1845,7 @@ def t_rep_digest(r: Runner) -> None:
         shutil.rmtree(g, ignore_errors=True)
         (g / "origin.git").mkdir(parents=True)
         r.git("init", "--bare", "-q", cwd=g / "origin.git")
-        r.git("clone", "-q", str(g / "origin.git"), str(g / "clone"), cwd=g)
+        r.git("clone", "-q", "-c", "core.autocrlf=false", str(g / "origin.git"), str(g / "clone"), cwd=g)
         mc.write_text(g / "clone" / "a.md", "x\n")
         for args in (["add", "a.md"], ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "a"],
                      ["push", "-q", "origin", "HEAD"]):
@@ -2450,7 +2450,7 @@ def _team_repo(r: Runner) -> tuple[Runner, Runner, Path]:
     clones = []
     for who, email in (("mei", MEI), ("grace", GRACE)):
         path = base / who
-        mc.run_git(["clone", "-q", str(remote), str(path)], cwd=base)
+        mc.run_git(["clone", "-q", "-c", "core.autocrlf=false", str(remote), str(path)], cwd=base)
         for k, v in (("user.name", who), ("user.email", email), ("commit.gpgsign", "false"),
                      ("core.autocrlf", "false"), ("pull.rebase", "true")):
             mc.run_git(["config", k, v], cwd=path)
@@ -2761,7 +2761,7 @@ def t_claim_race(r: Runner) -> None:
     check = r.root.parent / "team" / "check"
     if check.exists():
         _rmtree(check)
-    mc.run_git(["clone", "-q", str(remote), str(check)], cwd=r.root.parent)
+    mc.run_git(["clone", "-q", "-c", "core.autocrlf=false", str(remote), str(check)], cwd=r.root.parent)
     doubles, owners, sets = [], {}, {}
     for k in range(1, 5):
         for i in range(1, 4):
@@ -3274,7 +3274,7 @@ def t_runner_safe(r: Runner) -> None:
     git_init(remote, bare=True)
     clone = root.parent / "runner-clone"
     r.git("push", "-q", str(remote), "HEAD:refs/heads/main")
-    mc.run_git(["clone", "-q", str(remote), str(clone)], cwd=root.parent)
+    mc.run_git(["clone", "-q", "-c", "core.autocrlf=false", str(remote), str(clone)], cwd=root.parent)
     for k, v in (("user.name", "Runner Machine"), ("user.email", GRACE), ("commit.gpgsign", "false")):
         mc.run_git(["config", k, v], cwd=clone)
     page = f"raw/signals/{TODAY}/demo-news/injected-page.md"

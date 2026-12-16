@@ -10,7 +10,9 @@
       "mcp__claude_ai_Gmail__forward",
       "mcp__apollo__apollo_emailer_campaigns_add_contact_ids",
       "mcp__apollo__apollo_emailer_*",
-      "mcp__apollo__apollo_sequences_*"
+      "mcp__apollo__apollo_sequences_*",
+      "Bash(git config *salesmama*)",
+      "PowerShell(git config *salesmama*)"
     ],
     "ask": [
       "Bash(python3 scripts/send.py --send *)",
@@ -64,7 +66,7 @@
         ]
       },
       {
-        "matcher": "Bash",
+        "matcher": "Bash|PowerShell",
         "hooks": [
           {
             "type": "command",

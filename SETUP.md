@@ -117,7 +117,7 @@ __pycache__/
   }
 }
 ```
-> Hooks run through `.claude/hooks/py.sh`, which tries `python3`, `python` and `py -3` and skips the Windows Store stub. The write guard has `"onFailure": "block"` (Claude Code 2.1.295 or later): if it cannot start, the write is **blocked**, not allowed. So on Windows install **Git for Windows** (it provides `sh`): without it every edit is blocked. `python scripts/doctor.py --preflight` checks all of this.
+> Hooks run through `.claude/hooks/py.sh`, which tries `python3`, `python` and `py -3` and skips the Windows Store stub. The write guard has `"onFailure": "block"` (Claude Code 2.1.295 or later): if it cannot start, the write is **blocked**, not allowed. So on Windows install **Git for Windows** (it provides `sh`): without it every edit is blocked. `python scripts/doctor.py --preflight` checks all of this. A second PreToolUse hook (`runner_bash_guard.py`, matcher `Bash|PowerShell`) does nothing in a normal session and, under the nightly runner (`MAMA_RUNNER`), lets through only the commands in `scripts/runner_policy.py`; it also blocks when it cannot start, so a broken Python stops shell commands too.
 > In Phase 4, add the email server's **send** tool(s) to `permissions.deny` using the exact names it exposes (`mcp__<server>__<tool>`). List the server's tools first and confirm the names.
 
 `.mcp.json` → `{ "mcpServers": {} }` (filled in Phase 4; auth is per user)
