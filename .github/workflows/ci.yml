@@ -22,7 +22,7 @@ jobs:
       - name: Preflight
         run: python scripts/doctor.py --preflight
       - name: Harness self-test
-        run: python scripts/selftest.py
+        run: python scripts/selftest.py -v
       - name: Wiki lint
         run: python scripts/lint.py
       - name: Eval gate
