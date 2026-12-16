@@ -19,16 +19,18 @@ Two steps, so a person always sees what goes out before it goes:
         Settles sends whose outcome is unknown (outbox.py). Email: the Gmail draft
         still exists -> not sent; gone and a message in Sent carries our
         X-Sales-Mama-Key -> sent; otherwise it stays uncertain and the rep decides
-        with --mark (WhatsApp is always the rep's call).
+        with --mark (WhatsApp is always the rep's call). Never concludes "not sent"
+        from an empty search.
 
 At most once (scripts/outbox.py): each send is journaled before the API call; a
 send with no clear answer becomes `uncertain`, counts in the quota and is never
 retried until --reconcile settles it. One --send at a time per repo (lock).
 No send on any channel without a read of `origin` in the last 10 minutes (its
 suppression list and the `paused_until` team switch). Test transports
-(MAMA_SEND_TRANSPORT=fake, MAMA_FAKEAPI) work only in a sandbox repo (no origin,
-or origin on the local disk); a real send refuses a pinned clock (MAMA_NOW,
-MAMA_TODAY).
+(MAMA_SEND_TRANSPORT=fake, MAMA_FAKEAPI) work only in a sandbox repo: no origin,
+or `git config salesmama.sandbox true` AND an origin on this machine's disk. A real
+send refuses a pinned clock (MAMA_NOW, MAMA_TODAY). A message already attempted
+under another draft file (same account, contact, step, channel) is blocked too.
 
 Hard refusals, whatever the agent says: sending switched off in
 knowledge/sending.yaml; the account's market not in markets.yaml `live`
@@ -167,6 +169,15 @@ def live_message(root: Path, page: mc.Page, token: str) -> dict:
             "draft": None}
 
 
+def outbox_hold(root: Path, page: mc.Page) -> str:
+    """Why this draft must not go out now: an earlier attempt of this file, or of the same message
+    (account, contact, step, channel) saved as another draft file."""
+    m = page.meta or {}
+    key = ob.key_for(mc.rel_posix(page.path, root))
+    return ob.blocking_reason(ob.read(root, key)) or ob.blocking_for(
+        root, m.get("account", ""), m.get("contact", ""), m.get("step", ""), m.get("channel", ""), own_key=key)
+
+
 def msg_hash(msg: dict) -> str:
     return ch.body_hash(msg.get("to", ""), msg.get("subject", ""), msg.get("body", ""), msg.get("template", ""),
                         "|".join(msg.get("params") or []))
@@ -196,7 +207,7 @@ def evaluate(root: Path, user: dict, cfg: dict, page: mc.Page, msg: dict, mailbo
     mcfg = dc.load_market(root, info.get("market", ""))
     ok, why = window_open_now(mcfg, user.get("send_window_override"))
     checks.append({"check": "window_now", "ok": ok, "detail": why})
-    held = ob.blocking_reason(ob.read(root, ob.key_for(mc.rel_posix(page.path, root))))
+    held = outbox_hold(root, page)
     checks.append({"check": "outbox", "ok": not held, "detail": held or "no earlier attempt"})
     sup = (team or {}).get("suppression")
     if sup is not None:  # origin's list: a teammate's new opt-out counts before you pull it
@@ -289,7 +300,7 @@ def preview(root: Path, user: dict, cfg: dict) -> dict:
     items = []
     for n, page in enumerate(drafts, 1):
         m = page.meta
-        held = ob.blocking_reason(ob.read(root, ob.key_for(mc.rel_posix(page.path, root))))
+        held = outbox_hold(root, page)
         try:
             if held:  # an earlier attempt may have gone out: do not even read the mailbox draft
                 raise ch.ChannelError(held)
@@ -330,7 +341,10 @@ def send(root: Path, user: dict, cfg: dict, pid: str, which: str) -> dict:
     if prev.get("rep") != me:
         return {"ok": False, "error": f"preview {pid} belongs to {prev.get('rep')}"}
     created = dt.datetime.strptime(prev["created"], "%Y-%m-%d %H:%M")
-    if dt.datetime.strptime(mc.now_stamp(), "%Y-%m-%d %H:%M") - created > dt.timedelta(minutes=PREVIEW_TTL_MIN):
+    age = dt.datetime.strptime(mc.now_stamp(), "%Y-%m-%d %H:%M") - created
+    if age < -dt.timedelta(minutes=1):
+        return {"ok": False, "error": f"preview {pid} is dated in the future ({prev['created']}): run --preview again"}
+    if age > dt.timedelta(minutes=PREVIEW_TTL_MIN):
         return {"ok": False, "error": f"preview {pid} is older than {PREVIEW_TTL_MIN} minutes: run --preview again"}
     by_n = {it["n"]: it for it in prev.get("items", [])}
     wanted = sorted(by_n) if which.strip().lower() == "all" else \
@@ -359,17 +373,25 @@ def send(root: Path, user: dict, cfg: dict, pid: str, which: str) -> dict:
     if busy:
         return {"ok": False, "error": busy}
     try:
-        results = _send_items(root, user, cfg, pid, wanted, by_n, team, token, mailbox)
+        results = _send_items(root, user, cfg, pid, wanted, by_n, team, token, mailbox, lock)
     finally:
         lock.release()
     return {"ok": all(r["status"] == "sent" for r in results), "preview": pid, "results": results}
 
 
 def _send_items(root: Path, user: dict, cfg: dict, pid: str, wanted: list[int], by_n: dict, team: dict,
-                token: str, mailbox: str) -> list[dict]:
+                token: str, mailbox: str, lock: ob.SendLock) -> list[dict]:
     me = user["id"]
     results = []
-    for n in wanted:
+    for k, n in enumerate(wanted):
+        lock.renew()
+        if k:  # a long batch: every item needs a read of origin from the last 10 minutes too
+            team = ob.team_state(root)
+            stop = transport_refusal(team)
+            if stop:
+                for n2 in wanted[k:]:
+                    results.append({"n": n2, "status": "refused", "detail": [stop]})
+                break
         it = by_n[n]
         row = {"ts": mc.now_stamp(), "rep": me, "preview": pid, "item": n, "draft": it["draft"],
                "account": it["account"], "contact": it["contact"], "channel": it["channel"], "step": it["step"],
@@ -382,7 +404,7 @@ def _send_items(root: Path, user: dict, cfg: dict, pid: str, wanted: list[int], 
                 raise ch.ChannelError("draft file missing")
             if mc.norm(page.meta.get("sent_ref")):
                 raise ch.ChannelError(f"already sent ({page.meta.get('sent_ref')})")
-            held = ob.blocking_reason(ob.read(root, key))
+            held = outbox_hold(root, page)
             if held:
                 raise ch.ChannelError(held)
             msg = live_message(root, page, token)
@@ -436,7 +458,18 @@ def _send_items(root: Path, user: dict, cfg: dict, pid: str, wanted: list[int], 
 
 
 def reconcile(root: Path, user: dict, mark: str = "", mark_as: str = "") -> dict:
-    """Settle `sending`/`uncertain` journal entries of this rep (see the module docstring)."""
+    """Settle `sending`/`uncertain` journal entries of this rep, under the send lock."""
+    lock = ob.SendLock(root)
+    busy = lock.acquire()
+    if busy:
+        return {"ok": False, "error": busy}
+    try:
+        return _reconcile(root, user, mark, mark_as)
+    finally:
+        lock.release()
+
+
+def _reconcile(root: Path, user: dict, mark: str, mark_as: str) -> dict:
     me = user["id"]
     todo = [e for e in ob.entries(root) if e.get("rep") == me and e.get("status") in ("sending", "uncertain", "sent")]
     if mark:
@@ -445,6 +478,16 @@ def reconcile(root: Path, user: dict, mark: str = "", mark_as: str = "") -> dict
             return {"ok": False, "error": f"no uncertain send {mark} of yours"}
         if mark_as not in ("sent", "not_sent"):
             return {"ok": False, "error": "--as must be sent or not_sent"}
+        if mark_as == "not_sent" and e.get("channel") == "email" and not ch.fake():
+            # Before trusting "not sent", look in Sent once more: if our key is there, it went out.
+            try:
+                found = ch.gmail_find_sent(to=e.get("to", ""), after_epoch=_epoch(e), key=e["key"],
+                                           token=ch.gmail_access_token())
+            except ch.ChannelError as exc:
+                return {"ok": False, "error": f"could not check Sent first ({exc}): try again when connected"}
+            if found["match"]:
+                return {"ok": True, "results": [_settle(root, user, e, "sent", "gmail:" + found["match"],
+                                                        "found in Sent with our key (not marked not_sent)")]}
         return {"ok": True, "results": [_settle(root, user, e, mark_as, "", "marked by the rep")]}
     out = []
     token = ""
@@ -466,21 +509,30 @@ def reconcile(root: Path, user: dict, mark: str = "", mark_as: str = "") -> dict
             if e.get("draft_id") and ch.gmail_draft_exists(e["draft_id"], token=token):
                 out.append(_settle(root, user, e, "not_sent", "", "the Gmail draft is still in the mailbox"))
                 continue
-            after = str(e.get("started", ""))[:10].replace("-", "/")
-            found = ch.gmail_find_sent(to=e.get("to", ""), after=after, key=e["key"], token=token)
+            found = ch.gmail_find_sent(to=e.get("to", ""), after_epoch=_epoch(e), key=e["key"], token=token)
         except ch.ChannelError as exc:
             out.append({"key": e["key"], "status": e["status"], "detail": f"not checked: {exc}"})
             continue
         if found["match"]:
             out.append(_settle(root, user, e, "sent", "gmail:" + found["match"], "found in Sent with our key"))
-        elif not found["candidates"]:
-            out.append(_settle(root, user, e, "not_sent", "", "draft gone and nothing in Sent"))
         else:
+            # The draft is gone but Sent shows nothing with our key: search can lag or miss, so never
+            # conclude "not sent" here. The rep checks Sent and decides.
             ob.write(root, e["key"], {**e, "status": "uncertain"})
             out.append({"key": e["key"], "status": "uncertain", "to": e.get("to"), "detail":
-                        f"{found['candidates']} message(s) in Sent without our key: the rep decides with "
-                        f"`--reconcile --mark {e['key']} --as sent|not_sent`"})
+                        f"the Gmail draft is gone and {found['candidates']} message(s) to {e.get('to')} in Sent "
+                        f"carry no key: check Sent, then `--reconcile --mark {e['key']} --as sent|not_sent`"})
     return {"ok": True, "results": out}
+
+
+def _epoch(e: dict) -> int:
+    """Search window start for Sent: the attempt's start minus one day (local clock), as epoch seconds.
+    Gmail reads `after:YYYY/MM/DD` as midnight Pacific time, so a date alone can miss a morning send."""
+    try:
+        start = dt.datetime.strptime(str(e.get("started", ""))[:16], "%Y-%m-%d %H:%M")
+    except ValueError:
+        start = dt.datetime.now()
+    return int((start - dt.timedelta(days=1)).timestamp())
 
 
 def _settle(root: Path, user: dict, e: dict, status: str, ref: str, why: str) -> dict:

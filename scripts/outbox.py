@@ -19,7 +19,9 @@ text and stay on the rep's machine (only hashes and ids reach git, via approvals
 Team state (one rule for every channel): no send without a successful read of `origin` in the
 last 10 minutes. The read fetches origin and takes its `wiki/suppression.csv` (merged with the
 local list) and `knowledge/sending.yaml` `paused_until` (the team pause switch). Offline and no
-recent read -> refuse. A repo without `origin` is a sandbox: only test transports may send there.
+recent read -> refuse. A sandbox (where test transports may send) is a repo without `origin`, or one
+marked `git config salesmama.sandbox true` whose origin is on this machine's disk; a git error refuses.
+The same message (account, contact, step, channel) attempted under another draft file blocks too.
 
 Import only.
 """
@@ -102,6 +104,25 @@ def blocking_reason(entry: dict | None) -> str:
     return ""
 
 
+def identity(account: str, contact: str, step: str, channel: str) -> tuple[str, str, str, str]:
+    return (mc.norm(account), mc.norm(contact), mc.norm(step), mc.norm(channel))
+
+
+def blocking_for(root: Path, account: str, contact: str, step: str, channel: str, own_key: str = "") -> str:
+    """The same message (account, contact, step, channel) may already be out under ANOTHER draft file
+    (a redraft saves `...-first-2.md`): any such journal entry that is sending, uncertain or sent blocks."""
+    want = identity(account, contact, step, channel)
+    for e in entries(root):
+        if e.get("key") == own_key:
+            continue
+        if identity(e.get("account", ""), e.get("contact", ""), e.get("step", ""), e.get("channel", "")) != want:
+            continue
+        why = blocking_reason(e)
+        if why:
+            return f"the same {want[3]} {want[2]} to this contact: {why} (draft {e.get('draft', '?')})"
+    return ""
+
+
 def pending_today(root: Path, rep: str, on: dt.date) -> int:
     """Uncertain or in-flight sends of this rep today: they count in the quota (they may have gone out)."""
     n = 0
@@ -146,6 +167,14 @@ class SendLock:
             return ""
         return "could not take the send lock"
 
+    def renew(self) -> None:
+        """Keep the lock fresh during a long batch (it goes stale after 15 minutes)."""
+        if self.held:
+            try:
+                os.utime(self.path, None)
+            except OSError:
+                pass
+
     def release(self) -> None:
         if self.held:
             try:
@@ -158,20 +187,38 @@ class SendLock:
 # ----------------------------------------------------------------------------
 # Team state from origin (suppression + pause switch)
 # ----------------------------------------------------------------------------
-def origin_url(root: Path) -> str:
-    code, out, _ = mc.run_git(["remote", "get-url", "origin"], cwd=root, timeout=15)
-    return out.strip() if code == 0 else ""
+SANDBOX_KEY = "salesmama.sandbox"
+
+
+def origin_url(root: Path) -> tuple[str, str]:
+    """(url, error): url '' when there is no origin; error set when git itself failed (then: refuse)."""
+    code, out, err = mc.run_git(["remote"], cwd=root, timeout=15)
+    if code != 0:
+        return "", f"git failed ({(err.strip().splitlines() or [f'exit {code}'])[-1]}): sending blocked"
+    if "origin" not in [x.strip() for x in out.splitlines()]:
+        return "", ""
+    code, out, err = mc.run_git(["remote", "get-url", "origin"], cwd=root, timeout=15)
+    if code != 0 or not out.strip():
+        return "", "cannot read the origin URL: sending blocked"
+    return out.strip(), ""
 
 
 def is_local_url(url: str) -> bool:
-    """An origin on this machine's disk (a test or demo remote), not a shared team server."""
-    if not url:
+    """An origin on this machine's own disk. Network shares (UNC paths, //server/share, file://server/)
+    and every URL with a host (https://, ssh://, git@host:path) are not local."""
+    u = (url or "").replace("\\", "/")
+    if not u or u.startswith("//"):
         return False
-    if url.startswith("file://"):
-        return True
-    if "://" in url or (":" in url.split("/")[0] and not (len(url) > 1 and url[1] == ":")):
-        return False  # https://, ssh://, git@host:path
+    if u.startswith("file://"):
+        return u.startswith("file:///")
+    if "://" in u or (":" in u.split("/")[0] and not (len(u) > 1 and u[1] == ":")):
+        return False
     return True
+
+
+def sandbox_marked(root: Path) -> bool:
+    code, out, _ = mc.run_git(["config", "--local", "--get", SANDBOX_KEY], cwd=root, timeout=15)
+    return code == 0 and out.strip().lower() == "true"
 
 
 def _origin_ref(root: Path) -> str:
@@ -191,12 +238,17 @@ def _stamp_path(root: Path) -> Path:
 def team_state(root: Path) -> dict:
     """{"ok", "error", "sandbox", "url", "ref", "suppression": mc.Suppression | None, "paused_until": str,
     "read_at"}. Fetches origin unless it was read in the last 10 minutes."""
-    url = origin_url(root)
+    url, err0 = origin_url(root)
+    if err0:
+        return {"ok": False, "error": err0, "sandbox": False, "url": "", "ref": "", "suppression": None,
+                "paused_until": "", "read_at": ""}
     if not url:
         return {"ok": True, "error": "", "sandbox": True, "url": "", "ref": "", "suppression": None,
                 "paused_until": "", "read_at": ""}
-    st = {"ok": False, "error": "", "sandbox": is_local_url(url), "url": url, "ref": _origin_ref(root),
-          "suppression": None, "paused_until": "", "read_at": ""}
+    # A repo with an origin is a team repo unless it is explicitly marked as a test repo (selftest, demo)
+    # AND its origin is on this machine's disk.
+    st = {"ok": False, "error": "", "sandbox": sandbox_marked(root) and is_local_url(url), "url": url,
+          "ref": _origin_ref(root), "suppression": None, "paused_until": "", "read_at": ""}
     stamp = _stamp_path(root)
     fresh = False
     try:

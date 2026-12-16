@@ -172,7 +172,7 @@ def git_init(path: Path, bare: bool = False) -> None:
         return
     for k, v in (("user.name", GIT_ID["name"]), ("user.email", GIT_ID["email"]),
                  ("commit.gpgsign", "false"), ("core.autocrlf", "false"),
-                 ("pull.rebase", "true")):
+                 ("pull.rebase", "true"), ("salesmama.sandbox", "true")):
         mc.run_git(["config", k, v], cwd=path)
 
 
@@ -1516,6 +1516,19 @@ def t_outbox(r: Runner) -> None:
         r.record("outbox: uncertain item is BLOCKED in the next preview and a new --send is refused",
                  not it.get("ok") and "outbox" in " ".join(it.get("problems", [])) and code == 1
                  and len(state.sent) == 1, f"{it.get('problems')} {d2} sent={len(state.sent)}")
+        # B1: a redraft of the same message (new file ...-first-2.md) must not go out either.
+        mc.write_text(draft, DRAFT_OK)
+        sp("draft_check.py", "--account", "harbourlight-foods", "--contact", "rachel-goh-harbourlight-foods",
+           "--step", "first", "--pattern", "first-test", "--products", "it-care", "--subject",
+           "Your Tampines kitchen", "--file", str(draft), "--save")
+        p3 = preview()
+        redo = [i for i in p3.get("items", []) if i.get("draft", "").endswith("-2.md")]
+        code3, d3 = send(p3.get("id", "x"))
+        r.record("outbox: a redraft of an uncertain message is BLOCKED and not sent (same account/contact/step)",
+                 bool(redo) and not redo[0].get("ok") and "same email first" in " ".join(redo[0].get("problems", []))
+                 and len(state.sent) == 1, f"{[i.get('problems') for i in p3.get('items', [])]} {d3} sent={len(state.sent)}")
+        for f in (root / "log" / "drafts").glob("*-2.md"):
+            f.unlink()
         r.record("outbox: the uncertain send counts in today's quota",
                  p2.get("quota_left") == p.get("quota_left", 0) - 1, f"{p.get('quota_left')} -> {p2.get('quota_left')}")
         heads = state.sent[0]["headers"] if state.sent else {}
@@ -1528,6 +1541,18 @@ def t_outbox(r: Runner) -> None:
         r.record("outbox: --reconcile finds it in Sent by its key -> sent, one sent touch",
                  rec.get("status") == "sent" and len(sent_rows) == 1 and sent_rows[0]["ref"] == "gmail:" + state.sent[0]["id"],
                  f"{rec} touches={sent_rows}")
+
+        # B2: draft gone and nothing with our key in Sent (search lag) -> stays uncertain, never not_sent.
+        reset()
+        p = preview()
+        control("accept-then-timeout")
+        send(p.get("id", "x"))
+        control("ok")
+        state.sent.clear()  # the search finds nothing
+        code, out = sp("send.py", "--reconcile", "--json")
+        rec = (_json(out).get("results") or [{}])[0]
+        r.record("outbox: draft gone + nothing found in Sent -> stays uncertain (the rep decides)",
+                 rec.get("status") == "uncertain" and [e["status"] for e in journal()] == ["uncertain"], str(rec))
 
         # 2. A clear refusal (429): nothing out, the item may be retried and reuses the same draft.
         reset()
@@ -1614,6 +1639,17 @@ def t_outbox(r: Runner) -> None:
         r.record("sandbox: fake transport with a shared-server origin -> refused",
                  code == 1 and "test transport" in d.get("error", ""), str(d))
         r.git("remote", "set-url", "origin", origin_url)
+        r.git("config", "--unset", "salesmama.sandbox")
+        code, d = send(p.get("id", "x"), MAMA_FAKEAPI=None, MAMA_SEND_TRANSPORT="fake")
+        r.git("config", "salesmama.sandbox", "true")
+        r.record("sandbox: fake transport with a local origin but no sandbox marker -> refused",
+                 code == 1 and "test transport" in d.get("error", ""), str(d))
+        local = [ob_.is_local_url(u) for u in ("C:/repos/team.git", "/srv/team.git", "file:///c/team.git")]
+        shared = [ob_.is_local_url(u) for u in ("\\\\nas\\team\\sales.git", "//nas/team/sales.git",
+                                                 "file://nas/team/sales.git", "git@host:team/sales.git",
+                                                 "https://host/team/sales.git")]
+        r.record("sandbox: network shares and hosts are never a local origin", all(local) and not any(shared),
+                 f"{local} {shared}")
         code, d = send(p.get("id", "x"), MAMA_FAKEAPI=None)
         r.record("sandbox: real transport with a pinned clock -> refused",
                  code == 1 and "pinned clock" in d.get("error", ""), str(d))
@@ -3084,7 +3120,7 @@ def t_hooks(r: Runner) -> None:
     cfg = json.loads((r.root / ".claude" / "settings.json").read_text(encoding="utf-8"))
     hooks = [h for groups in (cfg.get("hooks") or {}).values() for g in groups for h in g.get("hooks", [])]
     cmds = [h.get("command", "") for h in hooks]
-    guard = [h for h in hooks if "guard.py" in h.get("command", "")]
+    guard = [h for h in hooks if "scripts/guard.py" in h.get("command", "")]
     r.record("hooks: every hook runs through the Python launcher",
              bool(cmds) and all(".claude/hooks/py.sh" in c for c in cmds), "; ".join(c for c in cmds if "py.sh" not in c))
     r.record("hooks: the write guard blocks when it cannot run (onFailure: block)",

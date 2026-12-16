@@ -44,6 +44,7 @@ try {
   $allowed = (& $exe @pre scripts/runner_policy.py --allowed | Out-String).Trim()
   $denied = (& $exe @pre scripts/runner_policy.py --disallowed | Out-String).Trim()
   claude -p $Prompt `
+    --setting-sources project `
     --permission-mode dontAsk `
     --permission-prompts none `
     --allowedTools $allowed `

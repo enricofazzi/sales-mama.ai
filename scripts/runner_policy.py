@@ -127,8 +127,10 @@ def check(root: Path) -> list[str]:
             problems.append(f"{rel}: missing")
             continue
         code = _code_lines(p.read_text(encoding="utf-8"))
-        for need in ("MAMA_RUNNER", "--permission-mode dontAsk", "--permission-prompts none", "runner_policy.py --check", "runner_policy.py --allowed",
-                     "runner_policy.py --disallowed"):
+        # --setting-sources project: the machine's ~/.claude and .claude/settings.local.json allow rules
+        # would otherwise be added to the runner's.
+        for need in ("MAMA_RUNNER", "--setting-sources project", "--permission-mode dontAsk", "--permission-prompts none",
+                     "runner_policy.py --check", "runner_policy.py --allowed", "runner_policy.py --disallowed"):
             if need not in code:
                 problems.append(f"{rel}: does not use `{need}`")
         for bad in FORBIDDEN_IN_RUNNER:
@@ -157,6 +159,11 @@ def check(root: Path) -> list[str]:
                  for h in g.get("hooks", []) if "guard.py" in h.get("command", "")]
         if not any(h.get("onFailure") == "block" for h in hooks):
             problems.append(".claude/settings.json: no blocking guard.py hook on Edit|Write")
+        bash = [h for g in (cfg.get("hooks") or {}).get("PreToolUse") or []
+                if "Bash" in str(g.get("matcher", "")).split("|")
+                for h in g.get("hooks", []) if "runner_bash_guard.py" in h.get("command", "")]
+        if not any(h.get("onFailure") == "block" for h in bash):
+            problems.append(".claude/settings.json: no blocking runner_bash_guard.py hook on Bash")
     except (OSError, ValueError) as exc:
         problems.append(f".claude/settings.json: unreadable ({exc})")
     # 5. The guard knows the runner: it blocks a runner write to scripts/.
@@ -169,6 +176,15 @@ def check(root: Path) -> list[str]:
             problems.append(f"scripts/guard.py: lets the runner write scripts/x.py (exit {proc.returncode})")
     except (OSError, subprocess.SubprocessError) as exc:
         problems.append(f"scripts/guard.py: cannot run ({exc})")
+    # 6. The Bash hook blocks a command the policy does not allow, e.g. a redirect into scripts/.
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "python3 scripts/find.py > scripts/sync.py"}})
+    try:
+        proc = subprocess.run([sys.executable, str(root / "scripts" / "runner_bash_guard.py")], input=payload,
+                              text=True, capture_output=True, env=env, timeout=60)
+        if proc.returncode != 2:
+            problems.append(f"scripts/runner_bash_guard.py: lets the runner redirect into scripts/ (exit {proc.returncode})")
+    except (OSError, subprocess.SubprocessError) as exc:
+        problems.append(f"scripts/runner_bash_guard.py: cannot run ({exc})")
     return problems
 
 

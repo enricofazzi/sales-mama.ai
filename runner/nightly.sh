@@ -38,6 +38,7 @@ ALLOWED=$($PY scripts/runner_policy.py --allowed)
 DENIED=$($PY scripts/runner_policy.py --disallowed)
 
 claude -p "$PROMPT" \
+  --setting-sources project \
   --permission-mode dontAsk \
   --permission-prompts none \
   --allowedTools "$ALLOWED" \

@@ -27,6 +27,7 @@ import base64
 import email
 import email.policy
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -189,7 +190,7 @@ def _http(method: str, url: str, *, token: str = "", data: dict | None = None, f
         # Refused before connecting: nothing was sent. Anything later (timeout, reset): unknown.
         refused = isinstance(exc.reason, ConnectionRefusedError)
         raise ChannelError(f"network error: {exc.reason}", uncertain=writes and not refused) from None
-    except (OSError, ValueError) as exc:  # dropped connection or timeout while reading the reply
+    except (OSError, ValueError, http.client.HTTPException) as exc:  # dropped, timed out, cut short
         raise ChannelError(f"network error: {type(exc).__name__}", uncertain=writes) from None
     try:
         out = json.loads(raw)
@@ -348,10 +349,11 @@ def gmail_draft_exists(draft_id: str, token: str = "") -> bool:
         raise
 
 
-def gmail_find_sent(*, to: str, after: str, key: str, token: str = "") -> dict:
-    """Look in Sent for a message to `to` since `after` (YYYY/MM/DD). Returns {"match": id or "",
+def gmail_find_sent(*, to: str, after_epoch: int, key: str, token: str = "") -> dict:
+    """Look in Sent for a message to `to` since `after_epoch` (seconds). Returns {"match": id or "",
     "candidates": n}: `match` carries our X-Sales-Mama-Key, `candidates` counts all messages found."""
-    q = urllib.parse.quote(f"in:sent to:{to} after:{after}")
+    addr = (re.findall(r"[\w.+'-]+@[\w.-]+", to or "") or [to])[0]
+    q = urllib.parse.quote(f"in:sent to:{addr} after:{int(after_epoch)}")
     res = _http("GET", f"{gmail_url()}/messages?q={q}&maxResults=20", token=token)
     found = [m.get("id", "") for m in (res.get("messages") or []) if m.get("id")]
     for mid in found:
