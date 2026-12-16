@@ -8,6 +8,8 @@ Fails (exit 1) on what turns a guard off or crashes a send; warns on the rest:
     with PyYAML: otherwise the write guard blocks every write
   - the `python3` command that skills call is a real interpreter, not the
     Microsoft Store stub (which exits 49)
+  - the WhatsApp Graph API version (knowledge/sending.yaml `whatsapp.graph_version`,
+    default channels.GRAPH_VERSION) is v24.0 or later (warn: Meta retires old versions)
 
     python3 scripts/doctor.py --preflight
     python3 scripts/doctor.py --preflight --json
@@ -82,6 +84,14 @@ def checks(root: Path) -> list[dict]:
             ("Microsoft Store stub: commands in skills fail (hooks use the launcher). Turn off the python3 "
              "alias in Settings > Apps > Advanced app settings > App execution aliases, or install Python")
             if stub else f"{exe}: {detail}", "warn")
+    try:
+        import channels as ch
+        ver = ch.graph_version(root)
+        add("WhatsApp Graph API version", ch.graph_version_ok(ver),
+            ver if ch.graph_version_ok(ver) else f"{ver} is older than v24.0: set knowledge/sending.yaml "
+                                                  f"whatsapp.graph_version (Meta removes old versions)", "warn")
+    except Exception as exc:  # noqa: BLE001
+        add("WhatsApp Graph API version", False, str(exc), "warn")
     return res
 
 

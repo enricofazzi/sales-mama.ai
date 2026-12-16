@@ -9,7 +9,15 @@ repo, in the user's config folder, readable only by them:
 
 Override the folder with env MAMA_CONFIG_DIR. With env MAMA_SEND_TRANSPORT=fake
 nothing leaves the machine: Gmail drafts are read from the saved log/drafts file
-and every send returns a fake id (used by selftest.py).
+and every send returns a fake id (used by selftest.py). With env
+MAMA_FAKEAPI=http://127.0.0.1:<port> every call goes to scripts/fakeapi.py, a local
+stand-in for Gmail and the Graph API that can also fail on purpose; any host other
+than 127.0.0.1 or localhost is refused. Both are test transports: send.py accepts
+them only in a sandbox repo (no `origin`, or an `origin` on the local disk).
+
+Errors: a ChannelError with `uncertain=True` means the request may have reached
+the service (timeout, dropped connection, 5xx, unreadable reply after a POST).
+send.py then records the item as uncertain and never retries it on its own.
 
 Import only; for setup run `python3 scripts/connect.py`.
 """
@@ -33,17 +41,73 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mama_common as mc  # noqa: E402
 
 GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
-GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
-GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
 GMAIL_SCOPES = ("https://www.googleapis.com/auth/gmail.compose",
                 "https://www.googleapis.com/auth/gmail.readonly")
-GRAPH = "https://graph.facebook.com/v21.0"
+# Graph API version for WhatsApp: knowledge/sending.yaml `whatsapp: {graph_version: v24.0}` overrides it.
+# Meta removes old versions about two years after release (v21.0 goes on 2027-01-21).
+GRAPH_VERSION = "v24.0"
+GRAPH_MIN = (24, 0)
+GRAPH_VERSION_RE = re.compile(r"^v(\d+)\.(\d+)$")
 E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")
 TIMEOUT = 30
+FAKEAPI_HOSTS = ("127.0.0.1", "localhost")
 
 
 class ChannelError(Exception):
-    """A channel call failed; the message is safe to show (no secrets)."""
+    """A channel call failed; the message is safe to show (no secrets). `uncertain`: it may have reached
+    the service anyway (never retry on your own); `status`: the HTTP status, 0 when there was none."""
+
+    def __init__(self, msg: str, *, uncertain: bool = False, status: int = 0):
+        super().__init__(msg)
+        self.uncertain, self.status = uncertain, status
+
+
+def fakeapi_base() -> str:
+    """MAMA_FAKEAPI, only when it points at this machine; '' otherwise. Raises on any other host."""
+    url = os.environ.get("MAMA_FAKEAPI", "").strip().rstrip("/")
+    if not url:
+        return ""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "http" or (parts.hostname or "") not in FAKEAPI_HOSTS:
+        raise ChannelError(f"MAMA_FAKEAPI must be http://127.0.0.1:<port> (got {parts.hostname or url!r})")
+    return url
+
+
+def test_transport() -> str:
+    """'fake' or 'fakeapi' when a test transport is on, '' for the real services."""
+    if fake():
+        return "fake"
+    return "fakeapi" if os.environ.get("MAMA_FAKEAPI", "").strip() else ""
+
+
+def google_token_url() -> str:
+    base = fakeapi_base()
+    return f"{base}/token" if base else "https://oauth2.googleapis.com/token"
+
+
+def gmail_url() -> str:
+    base = fakeapi_base()
+    return f"{base}/gmail/v1/users/me" if base else "https://gmail.googleapis.com/gmail/v1/users/me"
+
+
+def graph_version(root: Path | None = None) -> str:
+    """The configured Graph API version (sending.yaml), or GRAPH_VERSION; refuses a malformed value."""
+    data = mc.load_yaml((root or mc.repo_root()) / "knowledge" / "sending.yaml", {}) or {}
+    wa = data.get("whatsapp") if isinstance(data, dict) else None
+    ver = mc.norm((wa or {}).get("graph_version") if isinstance(wa, dict) else "") or GRAPH_VERSION
+    if not GRAPH_VERSION_RE.match(ver):
+        raise ChannelError(f"knowledge/sending.yaml whatsapp.graph_version {ver!r} is not like v24.0")
+    return ver
+
+
+def graph_version_ok(ver: str) -> bool:
+    m = GRAPH_VERSION_RE.match(ver or "")
+    return bool(m) and (int(m.group(1)), int(m.group(2))) >= GRAPH_MIN
+
+
+def graph_url(root: Path | None = None) -> str:
+    base = fakeapi_base() or "https://graph.facebook.com"
+    return f"{base}/{graph_version(root)}"
 
 
 # ----------------------------------------------------------------------------
@@ -108,10 +172,11 @@ def _http(method: str, url: str, *, token: str = "", data: dict | None = None, f
         body = json.dumps(data).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    # A write that got no clear answer may still have happened: say so, so send.py never retries it.
+    writes = method in ("POST", "PUT")
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             raw = resp.read().decode("utf-8") or "{}"
-            return json.loads(raw)
     except urllib.error.HTTPError as exc:
         try:
             detail = json.loads(exc.read().decode("utf-8"))
@@ -119,9 +184,20 @@ def _http(method: str, url: str, *, token: str = "", data: dict | None = None, f
             msg = err.get("message") if isinstance(err, dict) else (detail.get("error_description") or err)
         except Exception:  # noqa: BLE001
             msg = exc.reason
-        raise ChannelError(f"HTTP {exc.code}: {msg}") from None
+        raise ChannelError(f"HTTP {exc.code}: {msg}", uncertain=writes and exc.code >= 500, status=exc.code) from None
     except urllib.error.URLError as exc:
-        raise ChannelError(f"network error: {exc.reason}") from None
+        # Refused before connecting: nothing was sent. Anything later (timeout, reset): unknown.
+        refused = isinstance(exc.reason, ConnectionRefusedError)
+        raise ChannelError(f"network error: {exc.reason}", uncertain=writes and not refused) from None
+    except (OSError, ValueError) as exc:  # dropped connection or timeout while reading the reply
+        raise ChannelError(f"network error: {type(exc).__name__}", uncertain=writes) from None
+    try:
+        out = json.loads(raw)
+    except ValueError:
+        raise ChannelError("the service sent a reply that is not JSON", uncertain=writes) from None
+    if not isinstance(out, dict):
+        raise ChannelError("the service sent an unexpected reply", uncertain=writes)
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -150,7 +226,7 @@ def gmail_access_token() -> str:
     tok, client = read_secret("gmail.json"), google_client()
     if not tok.get("refresh_token") or not client["client_id"]:
         raise ChannelError("Gmail is not connected: run `python3 scripts/connect.py gmail`")
-    res = _http("POST", GOOGLE_TOKEN, form={"client_id": client["client_id"], "client_secret": client["client_secret"],
+    res = _http("POST", google_token_url(), form={"client_id": client["client_id"], "client_secret": client["client_secret"],
                                              "refresh_token": tok["refresh_token"], "grant_type": "refresh_token"})
     if not res.get("access_token"):
         raise ChannelError("Gmail sign-in expired: run `python3 scripts/connect.py gmail` again")
@@ -158,7 +234,7 @@ def gmail_access_token() -> str:
 
 
 def gmail_profile(token: str) -> dict:
-    return _http("GET", f"{GMAIL}/profile", token=token)
+    return _http("GET", f"{gmail_url()}/profile", token=token)
 
 
 def _b64d(s: str) -> bytes:
@@ -201,7 +277,7 @@ def gmail_get_draft(root: Path, ref: str, draft_file: Path | None = None, token:
     """{id, to, subject, body, cc, bcc, raw} of a Gmail draft, read live (the rep may have edited it)."""
     if fake():
         return _fake_draft(root, ref, draft_file)
-    res = _http("GET", f"{GMAIL}/drafts/{urllib.parse.quote(ref)}?format=raw", token=token)
+    res = _http("GET", f"{gmail_url()}/drafts/{urllib.parse.quote(ref)}?format=raw", token=token)
     raw = (res.get("message") or {}).get("raw", "")
     msg = email.message_from_bytes(_b64d(raw), policy=email.policy.default)
     return {"id": res.get("id", ref), "to": str(msg.get("To", "")), "subject": str(msg.get("Subject", "")),
@@ -217,7 +293,7 @@ def gmail_create_draft(root: Path, *, sender: str, to: str, subject: str, body: 
     msg["From"], msg["To"], msg["Subject"] = sender, to, subject
     msg.set_content(body)
     raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
-    res = _http("POST", f"{GMAIL}/drafts", token=token, data={"message": {"raw": raw}})
+    res = _http("POST", f"{gmail_url()}/drafts", token=token, data={"message": {"raw": raw}})
     return res.get("id", "")
 
 
@@ -229,22 +305,62 @@ def _fake_call(kind: str, to: str) -> None:
             fh.write(f"{kind} {to}\n")
 
 
-def gmail_send_draft(draft: dict, *, unsubscribe_to: str, token: str = "") -> str:
-    """Add a List-Unsubscribe header, then send that exact draft. Returns the Gmail message id."""
+KEY_HEADER = "X-Sales-Mama-Key"
+
+
+def gmail_send_draft(draft: dict, *, unsubscribe_to: str, token: str = "", key: str = "") -> str:
+    """Add List-Unsubscribe and the outbox key header (X-Sales-Mama-Key, used by send.py --reconcile),
+    then send that exact draft. Returns the Gmail message id."""
     if fake():
         _fake_call("gmail", str(draft.get("to") or draft.get("id") or ""))
         return "fake-" + hashlib.sha1((draft.get("id") or "").encode()).hexdigest()[:12]
-    if draft.get("raw") and unsubscribe_to:
+    if draft.get("raw"):
         msg = email.message_from_bytes(_b64d(draft["raw"]), policy=email.policy.default)
-        if "List-Unsubscribe" not in msg:
+        changed = False
+        if unsubscribe_to and "List-Unsubscribe" not in msg:
             msg["List-Unsubscribe"] = f"<mailto:{unsubscribe_to}?subject=unsubscribe>"
+            changed = True
+        if key and msg.get(KEY_HEADER) != key:
+            del msg[KEY_HEADER]
+            msg[KEY_HEADER] = key
+            changed = True
+        if changed:
             raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
-            _http("PUT", f"{GMAIL}/drafts/{urllib.parse.quote(draft['id'])}", token=token,
-                  data={"id": draft["id"], "message": {"raw": raw}})
-    res = _http("POST", f"{GMAIL}/drafts/send", token=token, data={"id": draft["id"]})
+            try:
+                _http("PUT", f"{gmail_url()}/drafts/{urllib.parse.quote(draft['id'])}", token=token,
+                      data={"id": draft["id"], "message": {"raw": raw}})
+            except ChannelError as exc:  # the draft update is not a send: nothing went out yet
+                raise ChannelError(f"could not prepare the draft: {exc}", status=exc.status) from None
+    res = _http("POST", f"{gmail_url()}/drafts/send", token=token, data={"id": draft["id"]})
     if not res.get("id"):
-        raise ChannelError("Gmail returned no message id")
+        raise ChannelError("Gmail returned no message id", uncertain=True)
     return res["id"]
+
+
+def gmail_draft_exists(draft_id: str, token: str = "") -> bool:
+    """True if the draft is still in the mailbox (so it was not sent); raises ChannelError when unsure."""
+    try:
+        _http("GET", f"{gmail_url()}/drafts/{urllib.parse.quote(draft_id)}?format=minimal", token=token)
+        return True
+    except ChannelError as exc:
+        if exc.status == 404:
+            return False
+        raise
+
+
+def gmail_find_sent(*, to: str, after: str, key: str, token: str = "") -> dict:
+    """Look in Sent for a message to `to` since `after` (YYYY/MM/DD). Returns {"match": id or "",
+    "candidates": n}: `match` carries our X-Sales-Mama-Key, `candidates` counts all messages found."""
+    q = urllib.parse.quote(f"in:sent to:{to} after:{after}")
+    res = _http("GET", f"{gmail_url()}/messages?q={q}&maxResults=20", token=token)
+    found = [m.get("id", "") for m in (res.get("messages") or []) if m.get("id")]
+    for mid in found:
+        meta = _http("GET", f"{gmail_url()}/messages/{urllib.parse.quote(mid)}?format=metadata"
+                            f"&metadataHeaders={KEY_HEADER}", token=token)
+        heads = (meta.get("payload") or {}).get("headers") or []
+        if any(h.get("name", "").lower() == KEY_HEADER.lower() and h.get("value") == key for h in heads):
+            return {"match": mid, "candidates": len(found)}
+    return {"match": "", "candidates": len(found)}
 
 
 # ----------------------------------------------------------------------------
@@ -260,18 +376,18 @@ def whatsapp_status() -> dict:
 
 
 def whatsapp_check(phone_number_id: str, token: str) -> dict:
-    return _http("GET", f"{GRAPH}/{urllib.parse.quote(phone_number_id)}?fields=display_phone_number,verified_name",
+    return _http("GET", f"{graph_url()}/{urllib.parse.quote(phone_number_id)}?fields=display_phone_number,verified_name",
                  token=token)
 
 
 def whatsapp_templates(waba_id: str, token: str) -> list[dict]:
-    res = _http("GET", f"{GRAPH}/{urllib.parse.quote(waba_id)}/message_templates?fields=name,language,status&limit=200",
+    res = _http("GET", f"{graph_url()}/{urllib.parse.quote(waba_id)}/message_templates?fields=name,language,status&limit=200",
                 token=token)
     return list(res.get("data") or [])
 
 
 def whatsapp_send(*, to: str, template: str = "", lang: str = "en", params: list[str] | None = None,
-                  text: str = "") -> str:
+                  text: str = "", root: Path | None = None) -> str:
     """Send a template (first contact) or free text (within 24 h of the contact's reply). Returns the wamid."""
     if not E164_RE.match(to or ""):
         raise ChannelError(f"WhatsApp number {to!r} is not in +E.164 form")
@@ -288,11 +404,11 @@ def whatsapp_send(*, to: str, template: str = "", lang: str = "en", params: list
                                                   **({"components": comp} if params else {})})
     else:
         payload.update(type="text", text={"preview_url": False, "body": text})
-    res = _http("POST", f"{GRAPH}/{urllib.parse.quote(cfg['phone_number_id'])}/messages", token=cfg["token"],
-                data=payload)
+    res = _http("POST", f"{graph_url(root)}/{urllib.parse.quote(cfg['phone_number_id'])}/messages",
+                token=cfg["token"], data=payload)
     msgs = res.get("messages") or []
     if not msgs or not msgs[0].get("id"):
-        raise ChannelError("WhatsApp returned no message id")
+        raise ChannelError("WhatsApp returned no message id", uncertain=True)
     return msgs[0]["id"]
 
 

@@ -127,7 +127,7 @@ def connect_gmail(root: Path, client_file: str | None, no_browser: bool) -> int:
         print(f"Gmail not connected: {result.get('error') or 'no answer from the browser within 5 minutes'}")
         return 1
     try:
-        tok = ch._http("POST", ch.GOOGLE_TOKEN, form={
+        tok = ch._http("POST", ch.google_token_url(), form={
             "client_id": client["client_id"], "client_secret": client["client_secret"], "code": result["code"],
             "code_verifier": verifier, "grant_type": "authorization_code", "redirect_uri": redirect})
         if not tok.get("refresh_token"):
