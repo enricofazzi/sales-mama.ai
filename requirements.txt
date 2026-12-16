@@ -1,0 +1,3 @@
+pyyaml>=6
+# Windows has no tz database: needed for zones other than SG, MY, IN and UTC
+tzdata; sys_platform == "win32"

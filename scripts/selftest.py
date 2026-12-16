@@ -2545,6 +2545,37 @@ def t_busy(r: Runner) -> None:
             f.unlink(missing_ok=True)
 
 
+def t_doctor(r: Runner) -> None:
+    code, out, _ = r.py("doctor.py", "--preflight")
+    r.record("doctor: preflight passes on the demo repo", code == 0 and "preflight: ok" in out, f"exit {code}", out)
+    # No tz database (Windows without tzdata): SG/MY/IN still work, other zones fail loudly, sends do not crash.
+    probe = (
+        "import sys, zoneinfo\n"
+        "def _no_db(key): raise zoneinfo.ZoneInfoNotFoundError(key)\n"
+        "zoneinfo.ZoneInfo = _no_db; sys.path.insert(0, sys.argv[1]);"
+        "import datetime as dt, mama_common as mc, draft_check as dc, send;"
+        "assert mc.tzinfo_for('Asia/Singapore').utcoffset(None) == dt.timedelta(hours=8);"
+        "assert mc.tzinfo_for('UTC') is dt.timezone.utc;"
+        "bad = None\n"
+        "try: mc.tzinfo_for('Europe/Rome')\n"
+        "except ValueError as e: bad = str(e)\n"
+        "assert bad and 'requirements.txt' in bad, bad;"
+        "cfg = {'tz': 'Asia/Kuala_Lumpur', 'send_windows': {'days': ['mon', 'tue'], 'hours': '09:30-11:30'}};"
+        "dc.next_window(cfg); send.market_now(cfg); print('tz-ok')")
+    proc = subprocess.run([sys.executable, "-c", probe, str(r.root / "scripts")], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", env=r.env(), timeout=120)
+    r.record("doctor: no tz database -> SG/MY/IN sends work, other zones name the fix",
+             proc.returncode == 0 and "tz-ok" in proc.stdout, proc.stderr.strip()[-200:], proc.stderr)
+    mk = r.root / "knowledge" / "markets.yaml"
+    orig = mk.read_text(encoding="utf-8")
+    try:
+        mc.write_text(mk, orig.replace("Asia/Singapore", "Mars/Olympus_Mons", 1))
+        code, out, _ = r.py("doctor.py", "--preflight")
+        r.record("doctor: an unloadable market time zone fails preflight", code == 1 and "FAIL" in out, f"exit {code}", out)
+    finally:
+        mc.write_text(mk, orig)
+
+
 def t_help(r: Runner) -> None:
     bad = []
     for s in ("mama_common.py", "session_start.py", "sync.py", "build_index.py",
@@ -2552,7 +2583,8 @@ def t_help(r: Runner) -> None:
               "ingest.py", "eval.py", "fetch_dataset.py", "resolve.py", "score.py", "recommend.py",
               "draft_check.py", "classify_reply.py", "suppress.py", "claim.py", "allocate.py",
               "weekly.py", "crm_update.py", "channels.py", "connect.py", "send.py", "registry_data.py",
-              "company_check.py", "company_analytics.py", "appointments.py", "busy_import.py"):
+              "company_check.py", "company_analytics.py", "appointments.py", "busy_import.py",
+              "doctor.py"):
         code, out, _ = r.py(s, "--help")
         if code != 0 or "usage" not in out.lower():
             bad.append(s)
@@ -2579,7 +2611,7 @@ def main(argv: list[str] | None = None) -> int:
         for test in (t_help, t_no_presentation, t_frontmatter, t_guard, t_lint, t_lint_secrets, t_find, t_index, t_books, t_session,
                      t_sync, t_skills, t_ingest, t_fetch, t_resolve, t_score, t_recommend, t_eval,
                      t_draft_check, t_send, t_rep_digest, t_telegram, t_company_check, t_company_analytics, t_classify, t_suppress, t_suppression_spec, t_claim, t_claim_race, t_allocate,
-                     t_weekly, t_crm_update, t_appointments, t_busy):
+                     t_weekly, t_crm_update, t_appointments, t_busy, t_doctor):
             try:
                 test(runner)
             except Exception as exc:  # noqa: BLE001

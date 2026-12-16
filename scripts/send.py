@@ -38,11 +38,6 @@ import channels as ch  # noqa: E402
 import draft_check as dc  # noqa: E402
 import mama_common as mc  # noqa: E402
 
-try:
-    from zoneinfo import ZoneInfo
-except ImportError:  # pragma: no cover
-    ZoneInfo = None  # type: ignore
-
 APPROVAL_FIELDS = ("ts", "rep", "preview", "item", "draft", "account", "contact", "channel", "step", "to",
                    "body_sha256", "decision", "detail", "ref")
 SEND_CHANNELS = ("email", "whatsapp")
@@ -72,7 +67,7 @@ def market_now(mcfg: dict) -> dt.datetime:
     pinned = os.environ.get("MAMA_NOW", "").strip()
     if pinned:
         return dt.datetime.strptime(pinned[:16], "%Y-%m-%d %H:%M")
-    tz = ZoneInfo(mc.norm(mcfg.get("tz")) or "UTC") if ZoneInfo else None
+    tz = mc.tzinfo_for(mc.norm(mcfg.get("tz")) or "UTC")
     return dt.datetime.now(tz).replace(tzinfo=None)
 
 

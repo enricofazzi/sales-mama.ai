@@ -250,8 +250,9 @@ Also: *"how clean is my book?"* and *"compare SIA, Singtel and DBS"*. Real ACRA 
 
 ```bash
 git clone https://github.com/neam-lang/sales-mama.ai.git && cd sales-mama.ai
-python3 -c "import yaml" 2>/dev/null || python3 -m pip install --user pyyaml \
-  || python3 -m pip install --user --break-system-packages pyyaml   # Homebrew Python (PEP 668)
+python3 -m pip install --user -r requirements.txt \
+  || python3 -m pip install --user --break-system-packages -r requirements.txt   # Homebrew Python (PEP 668)
+python3 scripts/doctor.py --preflight       # preflight: ok
 python3 scripts/selftest.py                 # 213/213 passed
 claude                                      # then type: Set me up for Sales Mama
 ```

@@ -30,9 +30,9 @@ This file is written **for the agent to execute** (Claude Code or Codex). Humans
 
 ## Part A — Bootstrap (AGENT: execute A1–A10 in order)
 
-> **AGENT:** Work in the repo root, in plan mode in Claude Code. Stop and ask only at steps marked **ASK**. Scripts: Python 3.10+, **PyYAML is the only dependency**. Create only the files listed here.
+> **AGENT:** Work in the repo root, in plan mode in Claude Code. Stop and ask only at steps marked **ASK**. Scripts: Python 3.10+, **dependencies are in `requirements.txt`** (PyYAML; tzdata on Windows). Create only the files listed here.
 
-**A1. Environment.** Confirm `git --version` and `python3 --version` (≥ 3.10) work, and run `python3 -m pip install --user pyyaml`. If anything is missing, install it with the OS package manager (macOS: `xcode-select --install`; Windows: `winget install Python.Python.3.12` and `winget install Git.Git`). Then make sure `python3` resolves.
+**A1. Environment.** Confirm `git --version` and `python3 --version` (≥ 3.10) work, and run `python3 -m pip install --user -r requirements.txt` (PyYAML, plus tzdata on Windows), then `python3 scripts/doctor.py --preflight`. If anything is missing, install it with the OS package manager (macOS: `xcode-select --install`; Windows: `winget install Python.Python.3.12` and `winget install Git.Git`). Then make sure `python3` resolves.
 
 **A2. ASK the manager:** full name, work email, company name, GitHub handle, repo URL, CRM name, Claude Code / Codex / both, the runner machine's OS, and which markets are live now (SG, MY, IN) with which reps covering each.
 

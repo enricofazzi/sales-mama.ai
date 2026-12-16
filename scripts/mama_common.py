@@ -835,6 +835,27 @@ def market_cfg(root: Path | None, market: str) -> dict:
     return ((load_markets(root).get("markets") or {}).get(norm(market).upper()) or {})
 
 
+def tzinfo_for(name: str) -> dt.tzinfo:
+    """tzinfo for a time zone name, without the tz database when it can.
+
+    SG, MY, IN and UTC need no database (fixed offsets). Any other zone needs
+    zoneinfo data, which Windows lacks unless the tzdata package is installed
+    (requirements.txt); then this raises ValueError naming the fix, because a
+    send window computed in a guessed zone is worse than no send.
+    """
+    name = norm(name) or "UTC"
+    if name in _FIXED_OFFSETS:
+        return dt.timezone(_FIXED_OFFSETS[name], TZ_ABBR.get(name))
+    if name.upper() in ("UTC", "ETC/UTC", "Z"):
+        return dt.timezone.utc
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"time zone {name!r} needs the tz database: "
+                         f"python -m pip install -r requirements.txt ({type(exc).__name__})") from None
+
+
 def market_tz(root: Path | None, market: str) -> tuple[str, dt.tzinfo]:
     """(tz name, tzinfo) for a market; Singapore when unknown."""
     name = norm(market_cfg(root, market).get("tz")) or "Asia/Singapore"

@@ -17,7 +17,7 @@ description: 'Set up or health-check Sales Mama for the current user (or the nig
 - Ask one question at a time. At steps marked ASK, wait for the answer; never guess it.
 
 ## Steps: B1, a rep or the manager on their own machine
-1. Prerequisites: `git --version`, `python3 --version` (3.10+), `python3 -c "import yaml"`. Install what's missing: `python3 -m pip install --user pyyaml`; macOS `xcode-select --install`; Windows `winget install Python.Python.3.12` and `winget install Git.Git`, then make `python3` resolve (alias if needed).
+1. Prerequisites: `git --version`, `python3 --version` (3.10+), `python3 -c "import yaml"`. Install what's missing: `python3 -m pip install --user -r requirements.txt`; then `python3 scripts/doctor.py --preflight` must print `preflight: ok`; macOS `xcode-select --install`; Windows `winget install Python.Python.3.12` and `winget install Git.Git`, then make `python3` resolve (alias if needed).
 2. If you are not in the repo yet, `git clone <repo URL>` and work inside it. If GitHub auth fails, walk them through `gh auth login` (or their OS credential manager) and retry.
 3. ASK: if `git config user.name` or `user.email` is empty, ask for their name and work email and set both. The email is their identity.
 4. ASK, one at a time: full name; markets (SG, MY, IN); languages (only codes listed for those markets in `knowledge/markets.yaml`); territory: industries (terms from `knowledge/ontology.yaml` only, rule 7), regions, company size range; daily quota; max active accounts; monthly meeting target; tone; email signature.

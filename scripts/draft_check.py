@@ -36,11 +36,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mama_common as mc  # noqa: E402
 
-try:
-    from zoneinfo import ZoneInfo
-except ImportError:  # pragma: no cover
-    ZoneInfo = None  # type: ignore
-
 STEPS = ("connect", "first", "fu1", "fu2", "fu3", "reply")
 SEQ_STEPS = ("connect", "first", "fu1", "fu2", "fu3")
 CHANNELS = ("email", "linkedin", "whatsapp", "phone")
@@ -211,7 +206,7 @@ def is_send_day(day: dt.date, days: list[str], holidays: set[dt.date]) -> bool:
 def next_window(market_cfg: dict, override=None, now: dt.datetime | None = None) -> dict:
     """Next send slot in the market's time zone, skipping holidays."""
     tzname = mc.norm(market_cfg.get("tz")) or "UTC"
-    tz = ZoneInfo(tzname) if ZoneInfo else None
+    tz = mc.tzinfo_for(tzname)
     if now is None:
         now = dt.datetime.now(tz) if tz else dt.datetime.now()
         if mc.today() != now.date():  # MAMA_TODAY pins tests to a date, before the window
