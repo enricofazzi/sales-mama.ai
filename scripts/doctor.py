@@ -4,8 +4,10 @@ Fails (exit 1) on what turns a guard off or crashes a send; warns on the rest:
   - Python 3.10+ and PyYAML (python -m pip install -r requirements.txt)
   - every market time zone in knowledge/markets.yaml loads (Windows needs tzdata
     for zones other than SG, MY, IN and UTC)
-  - the `python3` command that skills and hooks call is a real interpreter, not
-    the Microsoft Store stub (which exits 49 and silently disables hooks)
+  - the hooks' launcher (.claude/hooks/py.sh, run by sh) finds a Python 3.10+
+    with PyYAML: otherwise the write guard blocks every write
+  - the `python3` command that skills call is a real interpreter, not the
+    Microsoft Store stub (which exits 49)
 
     python3 scripts/doctor.py --preflight
     python3 scripts/doctor.py --preflight --json
@@ -54,15 +56,31 @@ def checks(root: Path) -> list[dict]:
             add(f"time zone {code} ({name})", True, "ok")
         except ValueError as exc:
             add(f"time zone {code} ({name})", False, str(exc))
+    launcher = root / ".claude" / "hooks" / "py.sh"
+    sh = shutil.which("sh") or shutil.which("bash")
+    if launcher.is_file():
+        if not sh:
+            add("hooks launcher", False, "no sh on PATH (Windows: install Git for Windows, whose Git Bash "
+                                         "Claude Code uses for hooks); the write guard would block every write")
+        else:
+            try:
+                p = subprocess.run([sh, str(launcher), "-c", "import sys, yaml; print(sys.executable)"],
+                                   capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+                ok, detail = p.returncode == 0, (p.stdout or p.stderr).strip().splitlines()
+                detail = detail[-1][:160] if detail else f"exit {p.returncode}"
+            except (OSError, subprocess.SubprocessError) as exc:
+                ok, detail = False, type(exc).__name__
+            add("hooks launcher (Python + PyYAML)", ok,
+                detail if ok else f"{detail}: the hooks' Python needs PyYAML ({FIX} with that Python)")
     exe = shutil.which("python3")
     if not exe:
-        add("python3 command", False, "not on PATH: skills and hooks call python3", "warn")
+        add("python3 command", False, "not on PATH: skills call python3", "warn")
     else:
         ok, detail = _probe([exe])
         stub = "windowsapps" in exe.lower() and not ok
         add("python3 command", ok,
-            ("Microsoft Store stub: hooks would not run. Turn off the python3 alias in "
-             "Settings > Apps > Advanced app settings > App execution aliases, or install Python")
+            ("Microsoft Store stub: commands in skills fail (hooks use the launcher). Turn off the python3 "
+             "alias in Settings > Apps > Advanced app settings > App execution aliases, or install Python")
             if stub else f"{exe}: {detail}", "warn")
     return res
 
