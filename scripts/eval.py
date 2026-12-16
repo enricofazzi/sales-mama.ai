@@ -1,7 +1,22 @@
 """Quality evals for Sales Mama (PLAN.md §16), run after every phase.
 
 Each check reports PASS, FAIL or PENDING (not measurable yet: the phase that
-enables it is named). Exit 1 only when a check FAILs.
+enables it is named).
+
+Two suites (two gates):
+  regression  frozen fixtures only: evals/ (golden accounts with `as_of`, labelled
+              sets), evals/fixtures/ (frozen account pages and their raw/ sources,
+              copied to a temp folder), the skills' and console's A2UI examples, and
+              the code. knowledge/ is read as config (manager-owned, changed by PR).
+              Nothing under wiki/ or log/ is read. BLOCKS: exit 1 on any FAIL.
+              Code CI runs this one.
+              Checks: golden, labelled, golden_recommendation, replies, surfaces.
+  data        the team's live wiki/ and log/: every other check. WARNS: a FAIL
+              prints a WARN summary and exits 0, so broken team data never fails a
+              code PR; --strict makes it exit 1 (nightly or weekly health gate).
+  all         both (the default, as before this split): exit 1 on any FAIL in
+              either suite. Running eval.py without arguments is therefore never
+              more permissive than it used to be.
 
 Live from Phase 1:
   cited          account facts, Snapshot and Signals bullets cite an existing raw/ file (100%)
@@ -12,8 +27,13 @@ Live from Phase 1:
   resolution     resolve.py auto-link precision >= 95% per live market (Phase 2;
                  PENDING until 50 labelled items per live market)
 Live from Phase 3:
-  recommendation golden accounts: recommend.py's top product and the page's
-                 `recommended[0]` match the expected primary (>= 80%)
+  golden_recommendation (regression) recommend.py on the frozen copy of each
+                 golden account page (evals/fixtures/wiki/accounts/<id>.md), on the
+                 golden's `as_of` date, gives the expected primary and no must-not
+                 product (100%: the math is deterministic, ADR-0003)
+  recommendation (data) golden accounts' live wiki pages: recommend.py's top
+                 product and the page's `recommended[0]` match the expected
+                 primary (>= 80%)
   entities       contacts on account pages are named in a cited raw/ file, and
                  golden `Must not` strings appear nowhere on the page (0)
 Live from Phase 4 (over log/drafts/, saved by draft_check.py --save):
@@ -31,15 +51,21 @@ Pending until their phase:
   draft_quality (LLM judge, mama-weekly), vam_bounds (5),
   calibration (4+ weeks of touches).
 
-    python3 scripts/eval.py
+    python3 scripts/eval.py                        # --suite all: both, blocking
+    python3 scripts/eval.py --suite regression     # code CI
+    python3 scripts/eval.py --suite data           # team data health, warns
+    python3 scripts/eval.py --suite data --strict  # ... and exits 1 on a FAIL
     python3 scripts/eval.py --json
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -63,6 +89,7 @@ REPLIES_TARGET = 0.90
 class Check:
     def __init__(self, key: str, title: str, target: str):
         self.key, self.title, self.target = key, title, target
+        self.suite = ""  # set by run(): regression | data
         self.status = "PENDING"
         self.value = ""
         self.details: list[str] = []
@@ -78,7 +105,7 @@ class Check:
         return self
 
     def as_dict(self) -> dict:
-        return {"key": self.key, "title": self.title, "target": self.target,
+        return {"key": self.key, "suite": self.suite, "title": self.title, "target": self.target,
                 "status": self.status, "value": self.value, "details": self.details}
 
 
@@ -279,7 +306,7 @@ def sub_section(body: str, heading: str) -> str:
 
 
 def check_recommendation(root: Path) -> Check:
-    c = Check("recommendation", "Recommendation matches golden expectation (10 accounts)", "≥ 80%")
+    c = Check("recommendation", "Live golden account pages match the expectation (10 accounts)", "≥ 80%")
     if not (root / "scripts" / "recommend.py").is_file():
         return c.pending("Phase 3: recommend.py missing")
     import recommend as rc
@@ -314,6 +341,57 @@ def check_recommendation(root: Path) -> Check:
     pct = good / len(rows)
     return c.done(pct >= RECOMMENDATION_TARGET and len(rows) >= 1,
                   f"{good}/{len(rows)} ({100 * good // len(rows)}%)", details)
+
+
+FIXTURES = Path("evals") / "fixtures"
+
+
+def check_golden_recommendation(root: Path) -> Check:
+    """Regression: recommend.py on the frozen copy of every golden account page, on its `as_of` date.
+
+    The fixture tree (evals/fixtures/: wiki/accounts/<id>.md and the raw/ files they cite) and knowledge/
+    are copied to a temp folder, so nothing under the live wiki/ or log/ is read."""
+    c = Check("golden_recommendation", "Golden accounts on frozen pages: recommend.py gives the expected product",
+              "100%")
+    if not (root / "scripts" / "recommend.py").is_file():
+        return c.pending("Phase 3: recommend.py missing")
+    goldens = golden_pages(root)
+    if not goldens:
+        return c.pending("no golden accounts yet")
+    import recommend as rc
+    import score as sc
+    live = {str(m) for m in mc.as_list((mc.load_yaml(root / "knowledge" / "markets.yaml", {}) or {}).get("live"))}
+    good, n, details = 0, 0, []
+    with tempfile.TemporaryDirectory(prefix="mama-eval-") as tmp:
+        frozen = Path(tmp)
+        if (root / FIXTURES).is_dir():
+            shutil.copytree(root / FIXTURES, frozen, dirs_exist_ok=True)
+        if (root / "knowledge").is_dir():
+            shutil.copytree(root / "knowledge", frozen / "knowledge", dirs_exist_ok=True)
+        kn = sc.Knowledge(frozen)
+        for g in goldens:
+            gid = mc.norm(g.meta.get("id")) or g.path.stem
+            if live and mc.norm(g.meta.get("market")).upper() not in live:
+                continue
+            n += 1
+            as_of = mc.to_date(g.meta.get("as_of"))
+            if as_of is None:
+                details.append(f"{g.rel}: no `as_of` date (a golden holds on a frozen clock)")
+                continue
+            if not (frozen / "wiki" / "accounts" / f"{gid}.md").is_file():
+                details.append(f"{gid}: no frozen page {(FIXTURES / 'wiki' / 'accounts' / f'{gid}.md').as_posix()}")
+                continue
+            primary, never, _ = expected(g)
+            r = rc.recommend(frozen, gid, kn, on=as_of)
+            top = r["candidates"][0]["product"] if r.get("candidates") else "none"
+            if top == primary and top not in never:
+                good += 1
+            else:
+                details.append(f"{gid}: expected {primary}, recommend.py {top} (as of {as_of})"
+                               + (f", {r.get('reason')}" if r.get("reason") else ""))
+    if n == 0:
+        return c.pending("no golden account in a live market")
+    return c.done(good == n, f"{good}/{n} ({100 * good // n}%)", details)
 
 
 def check_entities(root: Path, accounts: list[mc.Page]) -> Check:
@@ -662,17 +740,47 @@ def pending_checks(root: Path) -> list[Check]:
     return out
 
 
-def run(root: Path) -> list[Check]:
+SUITES = ("regression", "data", "all")
+
+
+def run_regression(root: Path) -> list[Check]:
+    """Frozen fixtures and code only: never reads wiki/ or log/."""
+    return [check_golden(root), check_labelled(root), check_golden_recommendation(root),
+            check_replies(root), check_surfaces(root)]
+
+
+def run_data(root: Path) -> list[Check]:
+    """The team's live wiki/ and log/."""
     accounts = list(mc.iter_pages("account", root))
     live = [check_cited(root, accounts), check_catalog(root, accounts), check_suppression(root),
-            check_golden(root), check_labelled(root), check_resolution(root)]
-    live += [check_recommendation(root), check_entities(root, accounts)]
-    live += draft_checks(root) + send_checks(root) + [check_replies(root), check_allocation(root), check_surfaces(root), check_appointments(root)]
+            check_resolution(root), check_recommendation(root), check_entities(root, accounts)]
+    live += draft_checks(root) + send_checks(root) + [check_allocation(root), check_appointments(root)]
     return live + pending_checks(root)
 
 
+def run(root: Path, suite: str = "all") -> list[Check]:
+    out: list[Check] = []
+    for name, fn in (("regression", run_regression), ("data", run_data)):
+        if suite in (name, "all"):
+            for c in fn(root):
+                c.suite = name
+                out.append(c)
+    return out
+
+
+def blocking(checks: list[Check], suite: str, strict: bool) -> list[Check]:
+    """FAILs that make the exit code 1: regression always; data only in `all` or with --strict."""
+    return [c for c in checks if c.status == "FAIL"
+            and (c.suite == "regression" or suite == "all" or strict)]
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Run the PLAN.md §16 evals over evals/, wiki/ and log/.")
+    ap = argparse.ArgumentParser(description="Run the PLAN.md §16 evals: `regression` (frozen fixtures, blocks), "
+                                             "`data` (live wiki/ and log/, warns) or `all` (both, blocks).")
+    ap.add_argument("--suite", choices=SUITES, default="all",
+                    help="regression: frozen fixtures, exit 1 on FAIL (code CI); data: live team data, WARN and "
+                         "exit 0 unless --strict; all (default): both, exit 1 on any FAIL")
+    ap.add_argument("--strict", action="store_true", help="with --suite data: exit 1 on a FAIL instead of warning")
     ap.add_argument("--json", action="store_true", help="print results as JSON")
     ap.add_argument("-v", "--verbose", action="store_true", help="list every failing item")
     args = ap.parse_args(argv)
@@ -681,26 +789,38 @@ def main(argv: list[str] | None = None) -> int:
         print(mc.YAML_MISSING)
         return 1
     root = mc.repo_root()
-    checks = run(root)
+    checks = run(root, args.suite)
     failed = [c for c in checks if c.status == "FAIL"]
+    blocked = blocking(checks, args.suite, args.strict)
+    warned = [c for c in failed if c not in blocked]
+    code = 1 if blocked else 0
     if args.json:
-        print(json.dumps({"date": mc.today().isoformat(), "failed": len(failed),
+        print(json.dumps({"date": mc.today().isoformat(), "suite": args.suite, "strict": args.strict,
+                          "failed": len(failed), "blocking": len(blocked), "warned": len(warned),
                           "checks": [c.as_dict() for c in checks]}, indent=2))
-        return 1 if failed else 0
+        return code
     w = max(len(c.title) for c in checks)
-    print(f"{'Check'.ljust(w)}  {'Target':10}  Result   Value")
-    print(f"{'-' * w}  {'-' * 10}  -------  -----")
+    print(f"{'Suite':10}  {'Check'.ljust(w)}  {'Target':10}  Result   Value")
+    print(f"{'-' * 10}  {'-' * w}  {'-' * 10}  -------  -----")
     for c in checks:
-        print(f"{c.title.ljust(w)}  {c.target:10}  {c.status:7}  {c.value}")
+        status = "WARN" if c in warned else c.status
+        print(f"{c.suite:10}  {c.title.ljust(w)}  {c.target:10}  {status:7}  {c.value}")
         limit = None if args.verbose else 5
         for d in c.details[:limit] if c.status == "FAIL" else []:
             print(f"    - {d}")
         if c.status == "FAIL" and not args.verbose and len(c.details) > 5:
             print(f"    … {len(c.details) - 5} more (-v)")
     n = {s: sum(1 for c in checks if c.status == s) for s in ("PASS", "FAIL", "PENDING")}
-    print(f"\neval: {n['PASS']} pass, {n['FAIL']} fail, {n['PENDING']} pending"
-          + (" — FAILED" if failed else " — OK"))
-    return 1 if failed else 0
+    print(f"\neval ({args.suite}): {n['PASS']} pass, {n['FAIL']} fail, {n['PENDING']} pending"
+          + (" — FAILED" if blocked else " — WARN" if warned else " — OK"))
+    if warned:
+        print(f"WARN: {len(warned)} data check(s) failing on the team's wiki/ or log/: "
+              f"{', '.join(c.key for c in warned)}. Not blocking (exit 0); fix the data, "
+              "or run with --strict to make this exit 1.")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            for c in warned:
+                print(f"::warning title=eval data: {c.key}::{c.title}: {c.value}")
+    return code
 
 
 if __name__ == "__main__":

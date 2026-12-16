@@ -153,10 +153,12 @@ def setup(src: Path, dst: Path) -> None:
     gi = dst / ".gitignore"
     if not gi.is_file():
         mc.write_text(gi, "wiki/index.md\nwiki/books/\nrunner/logs/\n__pycache__/\n*.pyc\n")
-    # Golden accounts belong to the real repo, not the demo; t_eval plants its own.
+    # Golden accounts and their frozen fixtures belong to the real repo, not the demo; t_eval plants its own.
     for g in (dst / "evals" / "golden_accounts").glob("*.md"):
         if not g.name.startswith("_"):
             g.unlink()
+    if (dst / "evals" / "fixtures").is_dir():
+        _rmtree(dst / "evals" / "fixtures")
     # Install the skills mirror so lint's mirror check reflects the demo, not the real repo.
     subprocess.run([sys.executable, str(dst / "scripts" / "sync_skills.py")], cwd=str(dst),
                    capture_output=True, env={**os.environ, "MAMA_ROOT": str(dst)}, timeout=120)
@@ -969,6 +971,107 @@ def t_eval(r: Runner) -> None:
     finally:
         mc.write_text(hl, hl_orig)
         golden.unlink()
+
+
+REGRESSION_KEYS = {"golden", "labelled", "golden_recommendation", "replies", "surfaces"}
+
+
+def t_eval_suites(r: Runner) -> None:
+    """--suite regression reads only frozen fixtures and blocks; --suite data reads wiki/ and log/ and warns."""
+    import re as re_
+    sys.path.insert(0, str(r.root / "scripts"))
+    import recommend as rc
+
+    def ev(*args: str, today: str = TODAY) -> tuple[int, dict, str]:
+        p = subprocess.run([sys.executable, str(r.root / "scripts" / "eval.py"), *args], cwd=str(r.root),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env=r.env(MAMA_TODAY=today), timeout=300)
+        return p.returncode, _json(p.stdout), p.stdout + p.stderr
+
+    def st(d: dict) -> dict:
+        return {c["key"]: c["status"] for c in d.get("checks", [])}
+
+    # Freeze one golden account: its page and the raw/ files it cites go to evals/fixtures/.
+    hl = r.root / "wiki" / "accounts" / "harbourlight-foods.md"
+    hl_orig = mc.read_text(hl)
+    fx = r.root / "evals" / "fixtures"
+    mc.write_text(fx / "wiki" / "accounts" / "harbourlight-foods.md", hl_orig)
+    for rel in set(re_.findall(r"(raw/[^\s)\]>#]+)", hl_orig)):
+        if (r.root / rel).is_file():
+            (fx / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(r.root / rel, fx / rel)
+    prev_today = os.environ.get("MAMA_TODAY")
+    os.environ["MAMA_TODAY"] = TODAY
+    try:
+        best = rc.recommend(r.root, "harbourlight-foods")["candidates"][0]["product"]
+    finally:
+        if prev_today is None:
+            os.environ.pop("MAMA_TODAY", None)
+        else:
+            os.environ["MAMA_TODAY"] = prev_today
+    other = "managed-wifi" if best != "managed-wifi" else "it-care"
+    golden = r.root / "evals" / "golden_accounts" / "harbourlight-foods.md"
+
+    def plant(primary: str, as_of: str | None = TODAY) -> None:
+        mc.write_text(golden, "---\ntype: account\nid: harbourlight-foods\nmarket: SG\n"
+                      + (f"as_of: '{as_of}'\n" if as_of else "") + "---\n# golden\n"
+                      f"## Expected\n### Recommendation\n- {primary} — test\n### Must not\n- text: \"Ghost Person\"\n")
+
+    acc = r.root / "wiki" / "accounts" / "copperleaf-retail.md"
+    acc_orig = mc.read_text(acc)
+    try:
+        plant(best)
+        mc.update_frontmatter(hl, {"recommended": [best]})
+        code, d, out = ev("--suite", "regression", "--json")
+        s = st(d)
+        r.record("eval suites: regression runs only the frozen-fixture checks and passes",
+                 code == 0 and set(s) == REGRESSION_KEYS and s.get("golden_recommendation") == "PASS"
+                 and d.get("suite") == "regression", f"exit {code} {s}", out)
+        # The live page may drift (or vanish): regression reads the frozen copy, not wiki/.
+        hl.unlink()
+        code, d, out = ev("--suite", "regression", "--json")
+        mc.write_text(hl, hl_orig)
+        mc.update_frontmatter(hl, {"recommended": [best]})
+        r.record("eval suites: regression never reads the live wiki page",
+                 code == 0 and st(d).get("golden_recommendation") == "PASS", f"exit {code} {st(d)}", out)
+        for day in ("2027-02-01", "2028-06-01"):
+            code, d, out = ev("--suite", "regression", "--json", today=day)
+            r.record(f"eval suites: frozen clock, regression still passes on {day}",
+                     code == 0 and st(d).get("golden_recommendation") == "PASS", f"exit {code} {st(d)}", out)
+
+        # A broken line in the team's wiki/: regression green, data warns, --strict and `all` block.
+        mc.update_frontmatter(acc, {"recommended": ["ghost-product"]})
+        code, d, out = ev("--suite", "regression", "--json")
+        r.record("eval suites: a broken wiki/ page does not fail regression", code == 0 and "catalog" not in st(d),
+                 f"exit {code} {st(d)}", out)
+        code, d, out = ev("--suite", "data", "--json")
+        r.record("eval suites: data reports the broken page (FAIL, warned, exit 0)",
+                 code == 0 and st(d).get("catalog") == "FAIL" and d.get("warned") == 1 and d.get("blocking") == 0
+                 and not REGRESSION_KEYS & set(st(d)), f"exit {code} {st(d).get('catalog')}", out)
+        code, _, out = ev("--suite", "data")
+        r.record("eval suites: data text report prints a WARN line and exits 0",
+                 code == 0 and "WARN: 1 data check(s) failing" in out and "ghost-product" in out, f"exit {code}", out)
+        code, d, out = ev("--suite", "data", "--strict", "--json")
+        r.record("eval suites: data --strict exits 1", code == 1 and d.get("blocking") == 1, f"exit {code}", out)
+        code, d, out = ev("--json")
+        r.record("eval suites: no --suite = all, still exits 1 on a data FAIL",
+                 code == 1 and d.get("suite") == "all" and st(d).get("catalog") == "FAIL", f"exit {code}", out)
+        mc.write_text(acc, acc_orig)
+
+        # A broken golden: wrong expectation or no frozen clock fails regression.
+        plant(other)
+        code, d, out = ev("--suite", "regression", "--json")
+        r.record("eval suites: a wrong golden expectation fails regression (exit 1)",
+                 code == 1 and st(d).get("golden_recommendation") == "FAIL", f"exit {code} {st(d)}", out)
+        plant(best, as_of=None)
+        code, d, out = ev("--suite", "regression", "--json")
+        r.record("eval suites: a golden without as_of fails regression",
+                 code == 1 and st(d).get("golden_recommendation") == "FAIL", f"exit {code} {st(d)}", out)
+    finally:
+        mc.write_text(hl, hl_orig)
+        mc.write_text(acc, acc_orig)
+        golden.unlink(missing_ok=True)
+        _rmtree(fx)
 
 
 PATTERN_OK = """---
@@ -2706,8 +2809,7 @@ def main(argv: list[str] | None = None) -> int:
         setup(src, root)
         sys.path.insert(0, str(root / "scripts"))
         for test in (t_help, t_no_presentation, t_frontmatter, t_guard, t_lint, t_lint_secrets, t_find, t_index, t_books, t_session,
-                     t_sync, t_skills, t_ingest, t_fetch, t_resolve, t_score, t_recommend, t_eval,
-                     t_draft_check, t_send, t_rep_digest, t_telegram, t_telegram_demo, t_company_check, t_company_analytics, t_classify, t_suppress, t_suppression_spec, t_claim, t_claim_race, t_allocate,
+                     t_sync, t_skills, t_ingest, t_fetch, t_resolve, t_score, t_recommend, t_eval, t_eval_suites, t_draft_check, t_send, t_rep_digest, t_telegram, t_telegram_demo, t_company_check, t_company_analytics, t_classify, t_suppress, t_suppression_spec, t_claim, t_claim_race, t_allocate,
                      t_weekly, t_crm_update, t_appointments, t_busy, t_doctor, t_hooks):
             try:
                 test(runner)
