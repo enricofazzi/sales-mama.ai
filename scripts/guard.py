@@ -25,9 +25,13 @@ Allowed:
 Identity: `git config user.email` (or env MAMA_USER_EMAIL) matched against
 reps/*.md `email`. Users with no rep file are treated like reps.
 
-Malformed input or an internal error -> exit 0 with a warning on stderr
-(fail open). The guard prevents mistakes; GitHub CODEOWNERS and branch
-protection are the real control.
+An internal error (the guard's own code or mama_common failing) -> exit 2
+(fail closed): a page crafted to crash a parser must not switch the guard
+off. Malformed hook input (written by Claude Code, not by the model) -> exit 0
+with a warning on stderr. Claude Code itself blocks the write when this script
+cannot run at all ("onFailure": "block" in .claude/settings.json). The guard
+prevents mistakes; GitHub CODEOWNERS and branch protection are the real
+control.
 
 Test by hand:
     echo '{"tool_name":"Write","tool_input":{"file_path":"knowledge/x.md","content":"x"}}' \\
@@ -239,8 +243,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import mama_common as mc
     except Exception as exc:  # noqa: BLE001
-        _warn(f"cannot load mama_common ({exc}); allowing")
-        return 0
+        print(f"Sales Mama guard: cannot load mama_common ({type(exc).__name__}: {exc}); write blocked. "
+              "Run: python scripts/doctor.py --preflight", file=sys.stderr)
+        return 2
     try:
         data = sys.stdin.read()
         payload = json.loads(data) if data.strip() else None
@@ -256,8 +261,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Sales Mama guard: {b}", file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001
-        _warn(f"internal error ({type(exc).__name__}: {exc}); allowing")
-        return 0
+        print(f"Sales Mama guard: internal error ({type(exc).__name__}: {exc}); write blocked", file=sys.stderr)
+        return 2
     return 0
 
 

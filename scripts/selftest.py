@@ -235,6 +235,8 @@ def t_guard(r: Runner) -> None:
     guard_case(r, "rep writes .claude\\settings.json (backslashes) -> 2", 2, MEI,
                w(".claude\\settings.json"))
     guard_case(r, "unknown user writes AGENTS.md -> 2", 2, "nobody@example.com", w("AGENTS.md"))
+    guard_case(r, "internal error (NUL in path) -> 2, fail closed", 2, MEI, w("knowledge/x\x00.md"))
+    guard_case(r, "malformed hook input -> 0 (Claude Code's own input)", 0, MEI, "{not json")
     raw_existing = "raw/research/harbourlight-foods/2026-10-20-site.md"
     guard_case(r, "rep edits existing raw file -> 2", 2, MEI, e(raw_existing))
     guard_case(r, "manager edits existing raw file -> 2", 2, GRACE, e(raw_existing))
