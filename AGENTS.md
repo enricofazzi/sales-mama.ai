@@ -10,7 +10,7 @@ approval.
 ## Roles
 - `rep` — owns accounts, approves what is sent, uses mama-day / book / research / draft / send / replies / brief / handover.
 - `manager` — owns `knowledge/`, approves allocations and library changes, runs mama-manager /
-  allocate / weekly. The nightly runner runs under the manager's identity.
+  allocate / weekly. The nightly runner runs as `nightly-bot` (role rep), never as the manager.
 "lead" always means a sales prospect, never a person on the team.
 
 ## Layers

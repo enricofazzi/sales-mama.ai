@@ -88,7 +88,7 @@
 
 | When | Who | Command | What happens |
 |---|---|---|---|
-| 02:00 | Runner (manager identity, unattended) | `/mama-nightly` | Scan sources → resolve entities → score → VAMs refresh every book → allocation proposal → manager brief → lint → sync |
+| 02:00 | Runner (`nightly-bot`, rep identity, unattended) | `/mama-nightly` | Scan sources → resolve entities → score → VAMs refresh every book → allocation proposal → manager brief → lint → sync |
 | 08:30 | Manager | `/mama-manager` | Overnight hot accounts, approve or edit the allocation, clear the entity review queue, team book, risks |
 | 09:00 | Each rep | `/mama-day` | Replies triaged, VAM-prepared follow-ups turned into mailbox drafts, allocated accounts researched and drafted |
 | Any time | Rep | `/mama-book`, `/mama-brief`, `/mama-handover`, plain English | Book view, call or event prep, meeting log |

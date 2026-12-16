@@ -21,7 +21,7 @@ Sales Mama runs inside Claude Code or Codex on each user's machine, reads and wr
 - **Repo:** private; branch protection on `main` where your GitHub plan allows it; CODEOWNERS review for `knowledge/` and the harness.
 - **Identity:** each user works under their own git identity and their own Claude or Codex login. No shared accounts.
 - **Connectors:** each user signs in to their own mailbox with `connect.py gmail` (scopes `gmail.compose` + `gmail.readonly`, Workspace Internal client). Tokens live in `~/.config/sales-mama/` (mode 600), never in the repo; `guard.py` and `lint.py` block token files and strings. The WhatsApp System User token is typed by the person (`! python3 scripts/connect.py whatsapp`). Revoke access and rotate tokens when someone leaves (`GUIDE.md` §9).
-- **Runner:** one machine, the manager's identity, permissions narrowed with `--allowedTools`, logs kept locally in `runner/logs/`.
+- **Runner:** one machine, identity `nightly-bot` (role rep, `MAMA_RUNNER=1`), runner-safe (`scripts/runner_policy.py`): writes only `wiki/ log/` and new `raw/` files (guard), Bash only for named scripts, no direct `git push` (only `sync.py`), subagents without Bash; logs kept locally in `runner/logs/`.
 - **Secrets:** never committed. If a key is needed (e.g. Agent SDK for the console), it comes from the environment.
 - **Incidents:** if a draft or signal was wrong, add the case to `evals/` first, then fix. If personal data was mishandled, follow the market's breach rules in `knowledge/guardrails.md`.
 

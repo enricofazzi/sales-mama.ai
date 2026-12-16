@@ -34,22 +34,22 @@ description: 'Set up or health-check Sales Mama for the current user (or the nig
 ## Steps: B2, `--runner` (manager, on the runner machine)
 1. Confirm git email → `reps/<id>.md` with `role: manager`. Otherwise stop.
 2. Check the CLI is installed and signed in: `claude --version` (2.1.259+, needed for `--permission-prompts`) or `codex --version`.
-3. Make sure `runner/nightly.sh` (macOS/Linux, then `chmod +x`) or `runner/nightly.ps1` (Windows) matches SETUP.md "Runner files"; write it if missing. On Windows, if `python3` doesn't resolve, use the command that does, in the `--allowedTools` pattern too. If you changed it: `git add runner/`, `git commit -m "chore: nightly runner"`, `git push` (`sync.py` does not commit `runner/`).
-4. Dry run: `runner/nightly.sh "/mama-nightly dry-run"` (Windows: `runner\nightly.ps1 -Prompt "/mama-nightly dry-run"`), the same command line the schedule uses, writing `runner/logs/<YYYYMMDD-HHMM>-dry-run.json` (Codex: `codex exec --sandbox workspace-write "Run the mama-nightly skill in dry-run mode"`). It can take many minutes: run it in the background and wait. Show the log tail and the `run_status` it reports.
+3. Runner-safe gate: run `python3 scripts/runner_policy.py --check` (on Windows, if `python3` doesn't resolve, `python` or `py -3`). If it fails, STOP: show its list, say "the runner-safe package (roadmap 1.5) is missing or broken; update the repo through a reviewed PR", and do not write, repair, commit or schedule anything. Never edit `runner/`, the scripts or the permission lists here, not even to fix the Python name: `runner/nightly.*` find a working Python themselves. On macOS/Linux, `chmod +x runner/nightly.sh` if needed.
+4. Dry run: `runner/nightly.sh "/mama-nightly dry-run"` (Windows: `runner\nightly.ps1 -Prompt "/mama-nightly dry-run"`), the same command line the schedule uses, writing `runner/logs/<YYYYMMDD-HHMM>-dry-run.json`. Codex is not runner-safe (no write-guard hook): don't set it up as the runner. It can take many minutes: run it in the background and wait. Show the log tail and the `run_status` it reports.
 5. ASK: "Schedule the nightly run daily at 02:00 local time?" Only on an explicit yes:
    - macOS: ask launchd (recommended: runs a missed job on wake) or cron. launchd: write `~/Library/LaunchAgents/ai.salesmama.nightly.plist` (ProgramArguments `/bin/bash <repo>/runner/nightly.sh`, StartCalendarInterval Hour 2 Minute 0) and `launchctl bootstrap gui/$(id -u) <plist>`; cron: add `0 2 * * * <repo>/runner/nightly.sh` to `crontab`.
    - Linux: add `0 2 * * * <repo>/runner/nightly.sh` to `crontab`.
    - Windows: `schtasks /create /sc daily /st 02:00 /tn SalesMamaNightly /tr "powershell -File <repo>\runner\nightly.ps1"`.
-   - Codex on Mac: a Codex app Automation instead (daily, prompt "Run the mama-nightly skill", target: local project).
 6. Confirm the next run time (`launchctl print gui/$(id -u)/ai.salesmama.nightly`, `crontab -l`, or `schtasks /query /tn SalesMamaNightly`), and remind them the machine must be awake and online at 02:00.
 
 ## Health check (re-run)
-Report each as ok or fix: prerequisites · `reps/<id>.md` matches `templates/rep.md`, with valid markets and ontology terms · `python3 scripts/connect.py status` (sending switch, Gmail, WhatsApp) · no MCP send tool callable · `python3 scripts/lint.py` · `python3 scripts/sync_skills.py --check` (on drift run `sync_skills.py`, then start a new session) · manager only: runner schedule present. Fix what this user may fix; hand the rest to the manager.
+Report each as ok or fix: prerequisites · `reps/<id>.md` matches `templates/rep.md`, with valid markets and ontology terms · `python3 scripts/connect.py status` (sending switch, Gmail, WhatsApp) · no MCP send tool callable · `python3 scripts/lint.py` · `python3 scripts/sync_skills.py --check` (on drift run `sync_skills.py`, then start a new session) · manager only: runner schedule present and `python3 scripts/runner_policy.py --check` ok (if it fails, say the scheduled runner refuses to run until it passes). Fix what this user may fix; hand the rest to the manager.
 
 ## Never
 - Send anything, or create a real mailbox draft during setup (rule 1). Ask anyone to paste a token, password or OAuth secret into the chat.
 - Set `role: manager` outside bootstrap, or edit another person's `reps/` file (rule 6; the guard blocks it).
-- Schedule the runner without an explicit yes, or for a non-manager.
+- Schedule the runner without an explicit yes, or for a non-manager, or while `runner_policy.py --check` fails.
+- Write or edit `runner/` files, or widen their permissions.
 - Carry on past a callable send tool.
 
 ## Finish

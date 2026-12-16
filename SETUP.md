@@ -20,7 +20,7 @@ This file is written **for the agent to execute** (Claude Code or Codex). Humans
 **Manager (once)**
 1. Create a **private** GitHub repo, e.g. `sales-mama`, and invite the reps with write access.
 2. Install the Claude desktop app (Code) and/or the Codex app, plus git.
-3. Pick a **runner**: one machine that stays on overnight (your own laptop is fine). It runs the nightly job under your identity.
+3. Pick a **runner**: one machine that stays on overnight (your own laptop is fine). It runs the nightly job as `nightly-bot` (a rep, not you) under your Claude sign-in.
 4. Ask IT to approve one email MCP connector (Gmail or Microsoft 365) for **drafts only**. For Microsoft Graph that means `Mail.ReadWrite`, **not** `Mail.Send`.
 5. Put this file and `PLAN.md` in the repo root.
 
@@ -165,7 +165,7 @@ without the manager's approval.
 ## Roles
 - `rep` — owns accounts, sends messages, uses mama-day / book / research / draft / replies / brief / handover.
 - `manager` — owns `knowledge/`, approves allocations and library changes, runs mama-manager /
-  allocate / weekly. The nightly runner runs under the manager's identity.
+  allocate / weekly. The nightly runner runs as `nightly-bot` (role rep), never as the manager.
 "lead" always means a sales prospect, never a person on the team.
 
 ## Layers
@@ -504,50 +504,34 @@ updated:
 
 ### Runner files (`runner/`, Phase 7)
 
-`runner/nightly.sh` (macOS / Linux)
-```bash
-#!/usr/bin/env bash
-# Sales Mama nightly run (macOS / Linux). Scheduled by `mama-setup --runner`.
-# Runs under the manager's own Claude Code sign-in on the runner machine.
-# Usage: runner/nightly.sh ["/mama-nightly dry-run"]   (default prompt: /mama-nightly)
-set -uo pipefail
-cd "$(dirname "$0")/.." || exit 1
-# cron and launchd start with a bare PATH; add the usual install locations.
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-# The runner never sends (ADR-0007): send.py refuses under MAMA_RUNNER, and the CLI may not call it.
-export MAMA_RUNNER=1
-mkdir -p runner/logs
-TS=$(date +%Y%m%d-%H%M)
-PROMPT="${1:-/mama-nightly}"
-SUFFIX=""; [[ "$PROMPT" == *dry-run* ]] && SUFFIX="-dry-run"
-if ! mkdir runner/logs/.lock 2>/dev/null; then
-  echo "$TS skipped: another run holds runner/logs/.lock" >> runner/logs/runs.log
-  exit 1
-fi
-trap 'rmdir runner/logs/.lock' EXIT
+`runner/nightly.sh` (macOS / Linux) and `runner/nightly.ps1` (Windows, prompt as `-Prompt`) live in the repo
+and change only through a reviewed commit; `mama-setup --runner` never writes or repairs them. They are
+**runner-safe** (roadmap 1.5, `scripts/runner_policy.py`):
 
-claude -p "$PROMPT" \
-  --permission-mode acceptEdits \
-  --permission-prompts none \
-  --allowedTools "Bash(python3 scripts/*),Bash(git pull *),Bash(git add *),Bash(git commit *),Bash(git push),Bash(git status *),WebSearch,WebFetch,Read,Edit,Write,Agent,Skill" \
-  --disallowedTools "Bash(python3 scripts/send.py *),Bash(python3 scripts/connect.py *)" \
-  --output-format json > "runner/logs/$TS$SUFFIX.json" 2>&1
-CODE=$?
-echo "$TS prompt=\"$PROMPT\" exit=$CODE log=runner/logs/$TS$SUFFIX.json" >> runner/logs/runs.log
-exit $CODE
+- **Identity `nightly-bot`** (role rep, never the manager): they set `MAMA_RUNNER=1`, so the scripts and the write
+  guard see `nightly-bot`, and commits are authored by `nightly-bot@sales-mama.invalid`. The bot has no `reps/`
+  file: it owns no book and is never in an allocation pool. It may score every book, attach signals
+  (`resolve.py --attach`) and write an allocation *proposal*, never approve one.
+- **Writes only `wiki/`, `log/` and new `raw/` files**: `guard.py` blocks anything else under `MAMA_RUNNER`
+  (bootstrap included, paths outside the repo included), and the permission rules allow nothing else.
+- **No direct git writes**: no `git add/commit/push`; only `git pull --rebase --autostash`, `git status` and
+  `scripts/sync.py`, which stages `wiki/ raw/ log/ reps/ company-check/` only.
+- **Bash only for named scripts** (`find`, `fetch_dataset`, `resolve`, `score`, `allocate`, `lint`, `build_books`,
+  `sync`), never `scripts/*`; `send.py` and `connect.py` are denied and refuse under `MAMA_RUNNER` (ADR-0007).
+- **Subagents have no Bash**: `scout`, `researcher`, `vam`, `verifier`. The skills that spawn them run the scripts
+  (`fetch_dataset.py` in mama-scan, `score.py` in mama-vam and mama-day).
+- `--permission-mode dontAsk --permission-prompts none`: anything not allowed is denied, nobody is asked.
 
-# Codex alternative (enable network / web search for the sandbox in your Codex config first):
-# codex exec --sandbox workspace-write "Run the mama-nightly skill" > "runner/logs/$TS.log" 2>&1
-```
-`runner/nightly.ps1`: the same for Windows (`python3` → whatever resolves), taking the prompt as `-Prompt`.
-
-Both take an optional prompt (`runner/nightly.sh "/mama-nightly dry-run"`), refuse to start while another run holds `runner/logs/.lock`, and append `<ts> prompt=… exit=<code>` to `runner/logs/runs.log`. Both set `MAMA_RUNNER=1` and disallow `send.py` and `connect.py`: the runner never sends (ADR-0007).
+Both find a working Python (`python3`, `python`, `py -3`), run `runner_policy.py --check` and refuse to start
+`claude` if it fails, then take `--allowedTools` / `--disallowedTools` from `runner_policy.py --allowed` /
+`--disallowed`. Both take an optional prompt (`runner/nightly.sh "/mama-nightly dry-run"`), refuse to start while
+another run holds `runner/logs/.lock`, and append `<ts> prompt=… exit=<code>` (or `refused: …`) to
+`runner/logs/runs.log`. Codex is not runner-safe (no write-guard hook): don't schedule it as the runner.
 
 **Schedule** (agent sets it up in Part B2):
 - macOS: a launchd agent `~/Library/LaunchAgents/ai.salesmama.nightly.plist` (`StartCalendarInterval` Hour 2 Minute 0) runs a missed job when the Mac wakes; or `crontab` as on Linux (skipped if asleep).
 - Linux: `crontab` → `0 2 * * * /path/to/sales-mama/runner/nightly.sh`
 - Windows: `schtasks /create /sc daily /st 02:00 /tn SalesMamaNightly /tr "powershell -File C:\path\to\sales-mama\runner\nightly.ps1"`
-- Codex users on Mac may use Codex app **Automations** instead (daily, prompt "Run the mama-nightly skill", target: local project).
 
 ---
 
@@ -571,7 +555,8 @@ Both take an optional prompt (`runner/nightly.sh "/mama-nightly dry-run"`), refu
 
 The agent runs `mama-setup --runner`:
 1. Verifies the manager's identity and role.
-2. Writes `runner/nightly.sh` or `.ps1` for this OS.
+2. Runs `python3 scripts/runner_policy.py --check`. If the runner-safe package is missing or broken it **stops**:
+   it writes, repairs and schedules nothing.
 3. Runs it once in **dry-run** mode (`/mama-nightly dry-run` scans and scores without writing account pages) and shows the log.
 4. **Asks** before scheduling at 02:00 local time, then schedules it and confirms the next run time.
 

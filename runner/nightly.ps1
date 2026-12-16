@@ -1,5 +1,7 @@
 # Sales Mama nightly run (Windows). Scheduled by `mama-setup --runner` with schtasks.
-# Runs under the manager's own Claude Code sign-in on the runner machine.
+# Runner-safe (scripts/runner_policy.py): it runs as `nightly-bot` (role rep, not the
+# manager), writes only wiki/ raw/ log/, runs only the listed scripts and shares work only
+# through scripts/sync.py. It refuses to start when `runner_policy.py --check` fails.
 # Usage: nightly.ps1 ["/mama-nightly dry-run"]   (default prompt: /mama-nightly)
 param([string]$Prompt = "/mama-nightly")
 $ErrorActionPreference = "Continue"
@@ -13,14 +15,39 @@ if (Test-Path $lock) {
   exit 1
 }
 New-Item -ItemType Directory -Path $lock | Out-Null
-# The runner never sends (ADR-0007): send.py refuses under MAMA_RUNNER, and the CLI may not call it.
+# Identity nightly-bot: scripts and the write guard read MAMA_RUNNER; send.py and connect.py refuse (ADR-0007).
 $env:MAMA_RUNNER = "1"
+$env:GIT_AUTHOR_NAME = "Sales Mama nightly-bot"; $env:GIT_AUTHOR_EMAIL = "nightly-bot@sales-mama.invalid"
+$env:GIT_COMMITTER_NAME = $env:GIT_AUTHOR_NAME; $env:GIT_COMMITTER_EMAIL = $env:GIT_AUTHOR_EMAIL
+$code = 1
 try {
+  # The first Python 3.10+ that really runs (python3 is often the Microsoft Store stub).
+  $py = $null
+  foreach ($c in @(@("python3"), @("python"), @("py", "-3"))) {
+    $exe = $c[0]; $pre = @($c | Select-Object -Skip 1)
+    if (Get-Command $exe -ErrorAction SilentlyContinue) {
+      & $exe @pre -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" *> $null
+      if ($LASTEXITCODE -eq 0) { $py = $c; break }
+    }
+  }
+  if (-not $py) {
+    Add-Content "runner\logs\runs.log" "$ts refused: no working Python 3.10+ (run python scripts/doctor.py --preflight)"
+    exit 1
+  }
+  $exe = $py[0]; $pre = @($py | Select-Object -Skip 1)
+  $check = & $exe @pre scripts/runner_policy.py --check 2>&1
+  if ($LASTEXITCODE -ne 0) {
+    Add-Content "runner\logs\runs.log" "$ts refused: not runner-safe"
+    Add-Content "runner\logs\runs.log" ($check -join "`n")
+    exit 1
+  }
+  $allowed = (& $exe @pre scripts/runner_policy.py --allowed | Out-String).Trim()
+  $denied = (& $exe @pre scripts/runner_policy.py --disallowed | Out-String).Trim()
   claude -p $Prompt `
-    --permission-mode acceptEdits `
+    --permission-mode dontAsk `
     --permission-prompts none `
-    --allowedTools "Bash(python3 scripts/*),Bash(git pull *),Bash(git add *),Bash(git commit *),Bash(git push),Bash(git status *),WebSearch,WebFetch,Read,Edit,Write,Agent,Skill" `
-    --disallowedTools "Bash(python3 scripts/send.py *),Bash(python3 scripts/connect.py *)" `
+    --allowedTools $allowed `
+    --disallowedTools $denied `
     --output-format json *> "runner\logs\$ts$suffix.json"
   $code = $LASTEXITCODE
   Add-Content "runner\logs\runs.log" "$ts prompt=`"$Prompt`" exit=$code log=runner\logs\$ts$suffix.json"
@@ -29,5 +56,5 @@ try {
 }
 exit $code
 
-# Codex alternative:
-# codex exec --sandbox workspace-write "Run the mama-nightly skill" *> "runner\logs\$ts.log"
+# Codex: not runner-safe (no write-guard hook, and workspace-write lets it change scripts/).
+# Do not schedule Codex as the nightly runner.
