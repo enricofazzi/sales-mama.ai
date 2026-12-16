@@ -2580,6 +2580,45 @@ def t_doctor(r: Runner) -> None:
         mc.write_text(mk, orig)
 
 
+def t_hooks(r: Runner) -> None:
+    cfg = json.loads((r.root / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    hooks = [h for groups in (cfg.get("hooks") or {}).values() for g in groups for h in g.get("hooks", [])]
+    cmds = [h.get("command", "") for h in hooks]
+    guard = [h for h in hooks if "guard.py" in h.get("command", "")]
+    r.record("hooks: every hook runs through the Python launcher",
+             bool(cmds) and all(".claude/hooks/py.sh" in c for c in cmds), "; ".join(c for c in cmds if "py.sh" not in c))
+    r.record("hooks: the write guard blocks when it cannot run (onFailure: block)",
+             len(guard) == 1 and guard[0].get("onFailure") == "block", json.dumps(guard))
+    sh = shutil.which("sh") or shutil.which("bash")
+    if not sh:
+        r.record("hooks: launcher skips a Python that fails (Store stub)", True, "skipped: no sh on PATH")
+        return
+    tmp = Path(tempfile.mkdtemp(prefix="mama-hooks-"))
+    try:
+        stub, real = tmp / "stub", tmp / "real"
+        stub.mkdir()
+        real.mkdir()
+        for path, body in ((stub / "python3", "#!/bin/sh\nexit 49\n"),
+                           (real / "python", '#!/bin/sh\nexec "' + Path(sys.executable).as_posix() + '" "$@"\n')):
+            path.write_text(body, encoding="utf-8", newline="\n")
+            path.chmod(0o755)
+        launcher = str(r.root / ".claude" / "hooks" / "py.sh")
+
+        # the probe has no quotes: MSYS strips them on the way to a Windows python
+        def run(path_dirs: list[Path]) -> subprocess.CompletedProcess:
+            env = {**r.env(), "PATH": os.pathsep.join(str(d) for d in path_dirs)}
+            return subprocess.run([sh, launcher, "-c", "print(6 * 7)"], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", env=env, timeout=60)
+        p = run([stub, real])
+        r.record("hooks: launcher skips a Python that fails (Store stub)",
+                 p.returncode == 0 and p.stdout.strip() == "42", f"exit {p.returncode} {p.stderr.strip()[:120]}")
+        p = run([stub])
+        r.record("hooks: no working Python -> launcher fails (so the guard blocks)",
+                 p.returncode == 127 and "no working Python" in p.stderr, f"exit {p.returncode}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def t_help(r: Runner) -> None:
     bad = []
     for s in ("mama_common.py", "session_start.py", "sync.py", "build_index.py",
@@ -2615,7 +2654,7 @@ def main(argv: list[str] | None = None) -> int:
         for test in (t_help, t_no_presentation, t_frontmatter, t_guard, t_lint, t_lint_secrets, t_find, t_index, t_books, t_session,
                      t_sync, t_skills, t_ingest, t_fetch, t_resolve, t_score, t_recommend, t_eval,
                      t_draft_check, t_send, t_rep_digest, t_telegram, t_company_check, t_company_analytics, t_classify, t_suppress, t_suppression_spec, t_claim, t_claim_race, t_allocate,
-                     t_weekly, t_crm_update, t_appointments, t_busy, t_doctor):
+                     t_weekly, t_crm_update, t_appointments, t_busy, t_doctor, t_hooks):
             try:
                 test(runner)
             except Exception as exc:  # noqa: BLE001
