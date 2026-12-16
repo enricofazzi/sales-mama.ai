@@ -25,7 +25,7 @@ description: 'Run a rep''s whole morning: replies, VAM pre-drafts, follow-ups du
 3. Follow-ups due: `python3 scripts/find.py --owner me --due-before <tomorrow> --json`. For `fu1`–`fu3` steps not already covered by step 2, run **mama-draft**, within quota.
 4. Allocated queue: run **mama-target**. It lists new owned accounts and offers tier C self-claims.
 5. New accounts (`stage: new`), in tier then score order, while quota remains:
-   - Claude Code: spawn one `researcher` subagent per account, at most 5 at a time. Pass the account id and the rep id. Codex: run **mama-research** for each, one by one.
+   - Claude Code: spawn one `researcher` subagent per account, at most 5 at a time. Pass the account id and the rep id. It has no shell, so when it returns run `python3 scripts/score.py --id <id>` yourself and report score and tier. Codex: run **mama-research** for each, one by one.
    - After research, run **mama-recommend**, then **mama-draft** with step `first` (or `connect` if the playbook starts with LinkedIn).
    - If research found no cited signal, skip the draft and say "needs a signal".
 6. Rebuild the book: `python3 scripts/build_books.py --rep <me>`.

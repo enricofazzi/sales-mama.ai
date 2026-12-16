@@ -18,17 +18,17 @@ description: 'Run virtual account managers over one book, all books, or the hous
 ## Steps
 1. Books: one per rep in scope (`reps/*.md` with `role` rep or manager and owned accounts) plus `house` = unowned accounts (`find.py --owner none`).
 2. Select per book (`python3 scripts/find.py --owner <rep|none> --json`): accounts not in a closed stage where `vam_updated` is empty, or older than `updated`, `score_updated`, `last_touch`, or a `log/signals.csv` / `log/touches.csv` row for that account; plus any with `next_action_due` within 2 days. Skip books with nothing selected.
-3. Spawn one `vam` subagent per book, at most 5 at a time (Codex: one by one, following the same instructions). Give each: book id, today's date, the selected account ids, the rep's `reps/<id>.md` path, and the previous `score` / `tier` for each account (from the page before scoring).
-4. Each VAM, per account (rule 11 limits apply):
-   - If signals or touches are newer than `score_updated`: `python3 scripts/score.py --id <id>`.
+3. Score first (the `vam` subagent has no shell): note each selected account's current `score` / `tier`, then for those with signals or touches newer than `score_updated` run `python3 scripts/score.py --id <id>` (repeat `--id`; the nightly runner may score every book).
+4. Spawn one `vam` subagent per book, at most 5 at a time (Codex: one by one, following the same instructions). Give each: book id, today's date, the selected account ids, the rep's `reps/<id>.md` path, and the previous `score` / `tier` for each account (noted in step 3, before scoring).
+5. Each VAM, per account (rule 11 limits apply):
    - `risk:` from these flags: `hot` (score jump ≥ `hot_alert.score_jump`, or a new tier A), `no_touch_14d` (active, no touch for more than 14 days), `unanswered_reply` (a reply in touches with no later touch), `negative_signal` (e.g. `layoffs_or_closure`), `claim_lapsing` (claimed or allocated, no touch for 18+ of the 21 days), `contract_ending_no_plan` (`contract_end` within 120 days and no `next_action`).
    - `nba` and `nba_reason`: one concrete action, e.g. "fu1: reference the GeBIZ award (28 Oct)".
    - `## VAM notes`: replace the VAM's own previous block with a dated one: tier change if any, risk and NBA in a line each, then one pre-draft per due step as `### Pre-draft <step> · due <YYYY-MM-DD> · pattern <id> · to <contact-id>` followed by the text. Pre-drafts use `approved` patterns only, name only facts already on the page (rule 5), skip suppressed contacts (rule 2) and fit the market's channel and language (rule 14).
    - `vam_updated:` now. Nothing else on the page changes.
    - House VAM: no pre-drafts (no owner to send them); it returns pool accounts that rose from tier C to B or A.
-5. Each VAM returns a 5-line book summary. Write them to `log/briefs/<YYYY-MM-DD>-books.md`, one `## <rep>` block each plus `## house` (with the rising list). mama-nightly copies them into the manager brief; mama-book shows each rep their own block.
-6. Check bounds: `python3 scripts/lint.py`. If it flags a VAM out-of-bounds edit, restore that hunk from `git show HEAD:<path>` and report it.
-7. Rebuild the books: `python3 scripts/build_books.py`.
+6. Each VAM returns a 5-line book summary. Write them to `log/briefs/<YYYY-MM-DD>-books.md`, one `## <rep>` block each plus `## house` (with the rising list). mama-nightly copies them into the manager brief; mama-book shows each rep their own block.
+7. Check bounds: `python3 scripts/lint.py`. If it flags a VAM out-of-bounds edit, restore that hunk from `git show HEAD:<path>` and report it.
+8. Rebuild the books: `python3 scripts/build_books.py`.
 
 ## Never
 - Contact anyone or create a mailbox draft; pre-drafts are text in `## VAM notes` (rules 1, 11).
