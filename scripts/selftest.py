@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -1054,7 +1055,8 @@ def t_send(r: Runner) -> None:
     hl = root / "wiki" / "accounts" / "harbourlight-foods.md"
     con = root / "wiki" / "contacts" / "rachel-goh-harbourlight-foods.md"
     keep = [hl, con, root / "wiki" / "suppression.csv", root / "log" / "touches.csv", root / "reps" / "mei.md",
-            root / "knowledge" / "sending.yaml", root / "wiki" / "log.md"]
+            root / "knowledge" / "sending.yaml", root / "knowledge" / "markets.yaml",
+            root / "knowledge" / "whatsapp_templates.yaml", root / "wiki" / "log.md"]
     orig = {p: mc.read_text(p) for p in keep if p.is_file()}
     cfg_dir = root.parent / "mama-config"
     mc.write_text(root / "wiki" / "responses" / "patterns" / "first-test.md", PATTERN_OK)
@@ -1226,10 +1228,61 @@ def t_send(r: Runner) -> None:
         fails = [c["check"] for c in _json(out).get("checks", []) if not c["ok"]]
         r.record("draft_check: WhatsApp template stating a signal the account lacks -> template fails",
                  code == 1 and fails == ["template"], str(fails))
+        # Rule 5 applies to template parameters: an invented company or number is refused,
+        # and the rendered template body is what the length and entity checks read.
+        code, out = sp("draft_check.py", *wa, "--wa-template", "first-new-branch-wa", "--wa-params",
+                       "Rachel|Zenith Capital deal worth 5 million")
+        fails = [c["check"] for c in _json(out).get("checks", []) if not c["ok"]]
+        r.record("draft_check: WhatsApp template param naming an unknown company/number -> entities fails",
+                 code == 1 and fails == ["entities"], str(fails))
+        # ...also when the parameter carries opt-out wording (it must not vanish with the STOP sentence).
+        code, out = sp("draft_check.py", *wa, "--wa-template", "first-new-branch-wa", "--wa-params",
+                       "Rachel|Zenith Capital deal worth 5 million, reply STOP to opt out")
+        fails = [c["check"] for c in _json(out).get("checks", []) if not c["ok"]]
+        r.record("draft_check: WhatsApp param with opt-out wording is still checked -> entities fails",
+                 code == 1 and "entities" in fails, str(fails))
+        # ...and when the template itself puts a placeholder inside its opt-out sentence.
+        tfile = root / "knowledge" / "whatsapp_templates.yaml"
+        mc.write_text(tfile, orig[tfile] + "  optout-slot-wa:\n    name: optout_slot\n    lang: en\n"
+                      "    markets: [SG]\n    steps: [first]\n    signals: []\n"
+                      "    text: \"Hi {{1}}, a quick question about IT support. To opt out, reply to {{2}}.\"\n")
+        code, out = sp("draft_check.py", *wa, "--wa-template", "optout-slot-wa", "--wa-params",
+                       "Rachel|Zenith Capital")
+        fails = [c["check"] for c in _json(out).get("checks", []) if not c["ok"]]
+        mc.write_text(tfile, orig[tfile])
+        r.record("draft_check: a placeholder inside the opt-out sentence is still checked -> entities fails",
+                 code == 1 and "entities" in fails, str(fails))
+        code, out = sp("draft_check.py", *wa, "--wa-template", "first-new-branch-wa", "--wa-params",
+                       "Rachel|" + " ".join(["kitchen"] * 130))
+        fails = [c["check"] for c in _json(out).get("checks", []) if not c["ok"]]
+        r.record("draft_check: WhatsApp template over the word limit -> length fails",
+                 code == 1 and "length" in fails, str(fails))
         code, out = sp("draft_check.py", *wa, *tpl, "--save")
         d = _json(out)
+        length = next((c for c in d.get("checks", []) if c["check"] == "length"), {})
+        m = re.match(r"(\d+) words", str(length.get("detail", "")))
         r.record("draft_check: WhatsApp template with consent passes + saved",
                  code == 0 and "new Tampines kitchen" in d.get("body", "") and d.get("saved"), out[:600])
+        r.record("draft_check: WhatsApp template body is counted (not stripped with the STOP line)",
+                 bool(m) and int(m.group(1)) > 0, str(length))
+        # A market that is not in markets.yaml `live` never sends (ADR-0005), even with sending on:
+        # blocked in the preview, and refused at --send if `live` changes after a clean preview.
+        live_my = re.sub(r"(?m)^live:.*$", "live: [MY]", orig[root / "knowledge" / "markets.yaml"])
+        mc.write_text(root / "knowledge" / "markets.yaml", live_my)
+        p = preview()
+        r.record("send: account market not in markets.yaml live -> item blocked (market_live)",
+                 bool(p.get("items")) and not p["items"][0]["ok"] and "market_live" in problems(p), str(p)[:600])
+        mc.write_text(root / "knowledge" / "markets.yaml", orig[root / "knowledge" / "markets.yaml"])
+        p = preview()
+        mc.write_text(root / "knowledge" / "markets.yaml", live_my)
+        sent_before = mc.read_text(root / "log" / "touches.csv").count(",sent,")
+        code, d = send(p.get("id", "x"))
+        res = (d.get("results") or [{}])[0]
+        r.record("send: market dropped from live after the preview -> refused at --send, nothing sent",
+                 code == 1 and res.get("status") == "refused" and "market_live" in " ".join(res.get("detail") or [])
+                 and not res.get("ref") and mc.read_text(root / "log" / "touches.csv").count(",sent,") == sent_before,
+                 str(d)[:600])
+        mc.write_text(root / "knowledge" / "markets.yaml", orig[root / "knowledge" / "markets.yaml"])
         p = preview()
         code, d = send(p.get("id", "x"))
         res = (d.get("results") or [{}])[0]

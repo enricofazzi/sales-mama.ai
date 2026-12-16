@@ -15,7 +15,8 @@ Two steps, so a person always sees what goes out before it goes:
         log/touches.csv, the account's touch history and wiki/log.md.
 
 Hard refusals, whatever the agent says: sending switched off in
-knowledge/sending.yaml; the nightly runner (env MAMA_RUNNER); not the account
+knowledge/sending.yaml; the account's market not in markets.yaml `live`
+(ADR-0005); the nightly runner (env MAMA_RUNNER); not the account
 owner; suppressed email or domain; outside the market's send window or on a
 holiday; over the daily quota or the per-run cap; a Gmail draft whose recipient
 changed or that gained Cc/Bcc; the connected mailbox is not yours; WhatsApp
@@ -151,6 +152,12 @@ def evaluate(root: Path, user: dict, cfg: dict, page: mc.Page, msg: dict, mailbo
     chans = cfg.get("channels") or {}
     checks.append({"check": "channel_on", "ok": bool(chans.get(channel, True)),
                    "detail": f"{channel} {'on' if chans.get(channel, True) else 'off'} in knowledge/sending.yaml"})
+    market = mc.norm(info.get("market")).upper()
+    live = {mc.norm(m).upper() for m in mc.as_list(
+        (mc.load_yaml(root / "knowledge" / "markets.yaml", {}) or {}).get("live"))}
+    checks.append({"check": "market_live", "ok": market in live,
+                   "detail": f"{market or '(no market)'} {'is' if market in live else 'is not'} in markets.yaml "
+                             f"`live` ({', '.join(sorted(live)) or 'none'}; ADR-0005)"})
     mcfg = dc.load_market(root, info.get("market", ""))
     ok, why = window_open_now(mcfg, user.get("send_window_override"))
     checks.append({"check": "window_now", "ok": ok, "detail": why})

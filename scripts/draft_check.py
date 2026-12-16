@@ -54,6 +54,7 @@ E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")
 WA_WINDOW_HOURS = 24
 PLACEHOLDER_RE = re.compile(r"\{\{\s*(\d+)\s*\}\}")
 UNSUB_RE = re.compile(r"unsubscribe|opt out|opt-out|reply\s+\W?stop\W?|no longer wish", re.I)
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 URL_RE = re.compile(r"\b(?:https?://|www\.)[^\s>)]+", re.I)
 WORD_RE = re.compile(r"[A-Za-z0-9][\w'’&.-]*")
 # Capitalised runs ("Allied Health Expo", "Marcus", "IT Care"); joined by spaces, & or '-'.
@@ -267,12 +268,22 @@ def _iso_days(corpus: str) -> set[tuple[int, int]]:
 
 
 def strip_boilerplate(body: str, rep: dict | None) -> str:
-    """Body without the signature block and the unsubscribe line (they are checked separately)."""
+    """Body without the signature block and the opt-out sentence (they are checked separately).
+
+    Only the sentence that carries the opt-out is dropped, not its whole line: a WhatsApp template
+    keeps body and "Reply STOP to opt out." on one line, and dropping the line left nothing for the
+    length and entity (rule 5) checks to read.
+    """
     sig = [ln.strip() for ln in mc.norm((rep or {}).get("signature")).splitlines() if ln.strip()]
     keep = []
     for line in body.splitlines():
         s = line.strip()
-        if s in sig or UNSUB_RE.search(s):
+        if s in sig:
+            continue
+        if UNSUB_RE.search(s):
+            rest = [x for x in SENTENCE_SPLIT_RE.split(s) if x and not UNSUB_RE.search(x)]
+            if rest:
+                keep.append(" ".join(rest))
             continue
         keep.append(line)
     return "\n".join(keep)
@@ -424,6 +435,7 @@ def run_checks(root: Path, *, account_id: str, contact_id: str, step: str, chann
     r.add("channel", ch_ok, detail)
 
     # WhatsApp (ADR-0007): number, recorded consent, template outside the 24 h window.
+    wa_content = ""
     if channel == "whatsapp":
         number = wa_number(cmeta)
         info["wa_number"] = number
@@ -462,6 +474,11 @@ def run_checks(root: Path, *, account_id: str, contact_id: str, step: str, chann
                     problems.append("template text has no opt-out line (e.g. \"Reply STOP to opt out\")")
                 if not problems:
                     body = render_template(text, params)
+                    # Only a static opt-out sentence (no placeholder) is left out, and only from the approved
+                    # wording BEFORE the parameters go in: every parameter reaches the length and rule-5 checks.
+                    kept = [x for x in SENTENCE_SPLIT_RE.split(text)
+                            if x and not (UNSUB_RE.search(x) and not PLACEHOLDER_RE.search(x))]
+                    wa_content = render_template(" ".join(kept), params)
                     info.update(wa_template=mc.norm(tpl.get("name")), wa_lang=mc.norm(tpl.get("lang")) or "en",
                                 wa_params=params, wa_key=wa_template, body=body)
             r.add("template", not problems, "; ".join(problems) or f"`{wa_template}` → {tpl.get('name')}")
@@ -498,7 +515,7 @@ def run_checks(root: Path, *, account_id: str, contact_id: str, step: str, chann
           or f"{products or 'none'} in catalog")
 
     # Message rules.
-    content = strip_boilerplate(body, user)
+    content = wa_content or strip_boilerplate(body, user)
     words = len(WORD_RE.findall(content))
     if channel == "linkedin":
         r.add("length", len(body) <= LINKEDIN_MAX, f"{len(body)} chars (max {LINKEDIN_MAX})")
