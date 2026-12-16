@@ -2591,6 +2591,19 @@ def t_hooks(r: Runner) -> None:
              bool(cmds) and all(".claude/hooks/py.sh" in c for c in cmds), "; ".join(c for c in cmds if "py.sh" not in c))
     r.record("hooks: the write guard blocks when it cannot run (onFailure: block)",
              len(guard) == 1 and guard[0].get("onFailure") == "block", json.dumps(guard))
+    ask = set((cfg.get("permissions") or {}).get("ask") or [])
+    gated = ("scripts/send.py --send", "scripts/connect.py whatsapp", "scripts/connect.py telegram",
+             "scripts/connect.py companydata")
+    missing = [f"Bash({py} {cmd} *)" for cmd in gated for py in ("python3", "python", "py", "py -3")
+               if f"Bash({py} {cmd} *)" not in ask]
+    r.record("permissions: sends and connects ask under every interpreter name", not missing, ", ".join(missing))
+    web_bash = []
+    for agent in sorted((r.root / ".claude" / "agents").glob("*.md")):
+        tools = (mc.read_page(agent, r.root).meta or {}).get("tools") or ""
+        names = {t.strip() for t in str(tools).split(",")}
+        if {"WebFetch", "Bash"} <= names and agent.stem not in ("scout", "researcher"):  # Phase 1 removes these two
+            web_bash.append(agent.stem)
+    r.record("agents: a web-reading subagent has no Bash (verifier)", not web_bash, ", ".join(web_bash))
     sh = shutil.which("sh") or shutil.which("bash")
     if not sh:
         r.record("hooks: launcher skips a Python that fails (Store stub)", True, "skipped: no sh on PATH")

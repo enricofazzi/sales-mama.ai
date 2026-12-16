@@ -20,6 +20,7 @@ description: 'Send the rep''s ready drafts (email and WhatsApp) after the rep ap
 3. Ask which to send: "Send 1, 2 and 4?" Wait for the rep's answer. "All" means every READY item. Never pick for them, and never include a BLOCKED item.
 4. Send: `python3 scripts/send.py --send <preview-id> --items <n,n>`. Claude Code asks the rep to approve this exact command; that click is the approval. If the permission is refused, stop and say nothing was sent.
    - Codex (no ask rule): don't run it; give the rep the command to run themselves.
+   - If `python3` is not found or fails before sending (e.g. the Windows Store stub), stop: say nothing was sent and ask the rep to run `python scripts/doctor.py --preflight` themselves. Never retry the send with another interpreter (`python`, `py`) or another form of the command.
 5. Report each result: sent (with the account and channel), refused (with the reason), or error. `send.py` already logged `log/approvals.csv`, the `sent` touch, the account's touch history and stage `contacted`, and `wiki/log.md`.
 6. Re-score each sent account: `python3 scripts/score.py --id <id>`.
 
