@@ -243,7 +243,8 @@ def score_page(page: mc.Page, kn: Knowledge, touches: list[dict], on) -> dict:
 # Main -------------------------------------------------------------------------
 def select_pages(root: Path, ids: list[str], user: dict | None) -> tuple[list[mc.Page], str]:
     pages = list(mc.iter_pages("account", root))
-    manager = bool(user) and mc.norm(user.get("role")) == "manager"
+    # The nightly runner scores every book (fields only; VAM bounds are checked by lint).
+    manager = bool(user) and (mc.norm(user.get("role")) == "manager" or mc.is_runner(user))
     if ids:
         by_id = {p.id: p for p in pages}
         missing = [i for i in ids if i not in by_id]

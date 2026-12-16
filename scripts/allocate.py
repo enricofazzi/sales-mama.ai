@@ -628,8 +628,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     root = mc.repo_root()
     user = mc.current_user(root)
-    if not user or mc.norm(user.get("role")) != "manager":
-        print("allocate.py is for the manager (role: manager in reps/<id>.md).")
+    runner = mc.is_runner(user)  # the nightly runner may propose, never approve or reject
+    if not user or (mc.norm(user.get("role")) != "manager" and not runner) or \
+            (runner and (args.approve or args.reject)):
+        print("allocate.py is for the manager (role: manager in reps/<id>.md); "
+              "the nightly runner may only write a proposal.")
         return 1
     sup_error = mc.load_suppression(root).error
     if sup_error and not args.reject:  # rule 2: an unreadable opt-out list must not look like an empty pool

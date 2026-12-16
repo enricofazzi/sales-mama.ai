@@ -22,6 +22,13 @@ Allowed:
   `role: rep` (that is what mama-setup does)
 - paths outside the repo, and every other write
 
+Nightly runner (env MAMA_RUNNER, set by runner/nightly.*): the identity is
+`nightly-bot` and the guard is STRICTER than for any person, bootstrap
+included: it may write only inside wiki/, log/ and (new files) raw/ of this
+repo. Nothing in scripts/, .claude/, knowledge/, reps/, nothing outside the
+repo. It may edit any book's account pages (the VAM step; lint checks the
+VAM bounds). This closes "injected page -> write scripts/x.py -> run it".
+
 Identity: `git config user.email` (or env MAMA_USER_EMAIL) matched against
 reps/*.md `email`. Users with no rep file are treated like reps.
 
@@ -52,6 +59,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 PROTECTED_DIRS = ("knowledge/", "scripts/", "runner/", "integrations/", ".agents/", ".claude/", ".codex/")
 PROTECTED_FILES = ("AGENTS.md", "CLAUDE.md")
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+RUNNER_WRITE_DIRS = ("wiki/", "raw/", "log/")  # the nightly runner writes here and nowhere else
 CASE_INSENSITIVE_FS = sys.platform.startswith(("win", "darwin"))
 ROLE_MANAGER_RE = re.compile(r"""^\s*role\s*:\s*["']?manager\b""", re.M | re.I)
 SECRET_NAME_RE = re.compile(r"(^|/)(\.env(\.[^/]*)?|gmail\.json|whatsapp\.json|telegram[^/]*\.json|google-oauth-client[^/]*\.json|"
@@ -172,7 +180,10 @@ def check(payload: dict, root: Path, mc) -> None:
         _warn("no file_path in tool_input; allowing")
         return
     rel = resolve_rel(file_path, root, payload.get("cwd"))
+    runner = mc.runner_mode()
     if rel is None or rel in ("", "."):
+        if runner:
+            raise Block(f"the nightly runner writes only inside wiki/, raw/ and log/ of the repo, not {file_path}.")
         return  # outside the repo
     target = root / rel
 
@@ -183,6 +194,14 @@ def check(payload: dict, root: Path, mc) -> None:
     if any(SECRET_RE.search(t or "") for t in new_texts(tool, ti)):
         raise Block(f"the text for {rel} contains what looks like a token or private key; keep secrets in "
                     "~/.config/sales-mama/, never in the repo.")
+
+    if runner:
+        if not any(_startswith(rel, d) for d in RUNNER_WRITE_DIRS):
+            raise Block(f"{rel}: the nightly runner (nightly-bot) writes only wiki/, raw/ and log/; "
+                        "code, config, knowledge/ and reps/ change only through a reviewed commit.")
+        if _startswith(rel, "raw/") and target.exists():
+            raise Block(f"raw/ files are immutable: {rel} already exists. Add a new file instead.")
+        return
 
     if not rep_files(root):
         return  # bootstrap: no rep profiles yet

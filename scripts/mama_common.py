@@ -663,9 +663,30 @@ def load_reps(root: Path | None = None) -> list[dict]:
     return reps
 
 
+# The unattended nightly runner (runner/nightly.*) sets MAMA_RUNNER=1. Under it every
+# script and the write guard see the `nightly-bot` identity, a rep (never the manager),
+# whatever the machine's git email is. It has no reps/ file, so it is never in an
+# allocation pool and owns no book. The model cannot clear the variable for the hooks:
+# they inherit it from the claude process that runner/nightly.* starts.
+RUNNER_ID = "nightly-bot"
+RUNNER_EMAIL = "nightly-bot@sales-mama.invalid"
+
+
+def runner_mode() -> bool:
+    return bool(os.environ.get("MAMA_RUNNER", "").strip())
+
+
+def is_runner(user: dict | None) -> bool:
+    return bool(user) and bool(user.get("runner"))
+
+
 def current_user(root: Path | None = None) -> dict | None:
     """The reps/*.md entry whose `email` matches the git email (case-
-    insensitive), with at least 'id', 'role', 'email', '_path'; or None."""
+    insensitive), with at least 'id', 'role', 'email', '_path'; or None.
+    Under MAMA_RUNNER: the `nightly-bot` identity (role rep, 'runner': True)."""
+    if runner_mode():
+        return {"id": RUNNER_ID, "name": "Nightly bot", "role": "rep", "email": RUNNER_EMAIL,
+                "_path": "", "runner": True}
     root = root or repo_root()
     email = git_email(root).lower()
     if not email:

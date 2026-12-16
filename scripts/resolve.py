@@ -551,8 +551,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.items or not args.run:
         ap.error("items file and --run are required (or --eval)")
     user = mc.current_user(root)
-    if not args.dry_run and (not user or mc.norm(user.get("role")) != "manager"):
-        print("Refused: resolve.py writes run as the manager or the runner (manager identity).")
+    if not args.dry_run and (not user or (mc.norm(user.get("role")) != "manager" and not mc.is_runner(user))):
+        print("Refused: resolve.py writes run as the manager or the nightly runner (nightly-bot).")
         return 1
     path = Path(args.items)
     path = path if path.is_absolute() else root / path
