@@ -7,6 +7,18 @@ left. Anyone may suppress any contact: an opt-out is never blocked by ownership.
 
     python3 scripts/suppress.py --email jane@acme.example --reason unsubscribe
     python3 scripts/suppress.py --domain acme.example --reason unsubscribe   # whole company, only on request
+
+A possible opt-out (classify_reply.py `unsubscribe_suspected`) is held, not suppressed:
+
+    python3 scripts/suppress.py --suspect --email jane@acme.example     # block now: status unsubscribe_suspected
+    python3 scripts/suppress.py --pending                               # what waits for the rep
+    python3 scripts/suppress.py --email jane@acme.example               # rep confirms: suppress as above
+    python3 scripts/suppress.py --clear-suspect --email jane@acme.example   # rep says it was not an opt-out
+
+`--suspect` writes nothing to wiki/suppression.csv: it sets every matching contact page (by
+email, or `--contact <id>`) to `status: unsubscribe_suspected`, which draft_check.py (and so
+send.py, which re-runs it) refuses like any non-active status. With no matching contact page it
+exits 1: there is nothing to hold, so the rep must decide now.
 """
 from __future__ import annotations
 
@@ -20,6 +32,51 @@ import mama_common as mc  # noqa: E402
 
 FIELDS = ("value", "type", "reason", "added_by", "added_on")
 REASONS = ("unsubscribe", "complaint", "bounce", "manager", "legal")
+SUSPECTED = "unsubscribe_suspected"
+
+
+def _contacts(root: Path, email: str, contact: str) -> list:
+    email = email.strip().lower()
+    return [p for p in mc.iter_pages("contact", root)
+            if (contact and p.id == contact) or (email and mc.norm(p.meta.get("email")).lower() == email)]
+
+
+def suspect(root: Path, email: str, contact: str, by: str) -> dict:
+    """Hold a possible opt-out: matching active contacts -> status unsubscribe_suspected. No CSV row."""
+    on = mc.today().isoformat()
+    pages = _contacts(root, email, contact)
+    held, already = [], []
+    for page in pages:
+        st = mc.norm(page.meta.get("status")) or "active"
+        if st == "active":
+            mc.update_frontmatter(page.path, {"status": SUSPECTED, "updated": on})
+            held.append(page.id)
+        else:
+            already.append(f"{page.id} ({st})")
+    if held:
+        mc.append_log("reply", by, ", ".join(f"wiki/contacts/{c}.md" for c in held),
+                      "possible opt-out held: status unsubscribe_suspected until the rep confirms or clears it", root)
+    return {"suspected": held, "unchanged": already, "matched": len(pages)}
+
+
+def clear_suspect(root: Path, email: str, contact: str, by: str) -> dict:
+    """The rep read the reply and it is not an opt-out: unsubscribe_suspected -> active."""
+    on = mc.today().isoformat()
+    cleared = []
+    for page in _contacts(root, email, contact):
+        if mc.norm(page.meta.get("status")) == SUSPECTED:
+            mc.update_frontmatter(page.path, {"status": "active", "updated": on})
+            cleared.append(page.id)
+    if cleared:
+        mc.append_log("reply", by, ", ".join(f"wiki/contacts/{c}.md" for c in cleared),
+                      "possible opt-out cleared by the rep: status active", root)
+    return {"cleared": cleared}
+
+
+def pending(root: Path) -> list[dict]:
+    return [{"contact": p.id, "email": mc.norm(p.meta.get("email")), "account": mc.link_id(p.meta.get("account")),
+             "since": mc.norm(p.meta.get("updated"))}
+            for p in mc.iter_pages("contact", root) if mc.norm(p.meta.get("status")) == SUSPECTED]
 
 
 def suppress(root: Path, value: str, kind: str, reason: str, by: str) -> dict:
@@ -55,7 +112,7 @@ def suppress(root: Path, value: str, kind: str, reason: str, by: str) -> dict:
         if not page or not page.meta:
             continue
         active = [c for c in mc.iter_pages("contact", root)
-                  if mc.link_id(c.meta.get("account")) == acc and (mc.norm(c.meta.get("status")) or "active") == "active"
+                  if mc.link_id(c.meta.get("account")) == acc and (mc.norm(c.meta.get("status")) or "active") in ("active", SUSPECTED)
                   and mc.norm(c.meta.get("email"))]
         if (kind == "domain" or not active) and mc.norm(page.meta.get("stage")) != "do_not_contact":
             mc.update_frontmatter(p, {"stage": "do_not_contact", "updated": on})
@@ -72,7 +129,14 @@ def main(argv: list[str] | None = None) -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--email")
     g.add_argument("--domain")
+    g.add_argument("--contact", help="contact id (only with --suspect / --clear-suspect)")
+    g.add_argument("--pending", action="store_true", help="list contacts held as unsubscribe_suspected")
     ap.add_argument("--reason", default="unsubscribe", choices=REASONS)
+    m = ap.add_mutually_exclusive_group()
+    m.add_argument("--suspect", action="store_true",
+                   help="possible opt-out: block the contact now (status unsubscribe_suspected), no suppression row")
+    m.add_argument("--clear-suspect", action="store_true",
+                   help="the rep says the held reply was not an opt-out: status back to active")
     args = ap.parse_args(argv)
     mc.setup_stdout()
     if mc.yaml is None:
@@ -81,6 +145,26 @@ def main(argv: list[str] | None = None) -> int:
     root = mc.repo_root()
     user = mc.current_user(root)
     by = mc.norm((user or {}).get("id")) or "unknown"
+    if args.pending:
+        print(json.dumps(pending(root), indent=2))
+        return 0
+    if args.suspect or args.clear_suspect:
+        if args.domain:
+            print("--suspect / --clear-suspect take --email or --contact, not --domain")
+            return 1
+        if args.suspect:
+            res = suspect(root, args.email or "", args.contact or "", by)
+            print(json.dumps(res, indent=2))
+            if not res["matched"]:
+                print("no contact page matches: nothing to hold. Ask the rep now: confirm (suppress.py --email) "
+                      "or treat the reply as not an opt-out")
+                return 1
+            return 0
+        print(json.dumps(clear_suspect(root, args.email or "", args.contact or "", by), indent=2))
+        return 0
+    if args.contact:
+        print("--contact works only with --suspect or --clear-suspect; to suppress, give --email")
+        return 1
     if args.email and "@" not in args.email:
         print("--email needs a full address; use --domain for a whole company")
         return 1

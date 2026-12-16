@@ -239,7 +239,7 @@ vam, allocate, assign, claim, release, lint, nightly, weekly, unmapped.
   - channel: email | linkedin | phone | meeting
   - step: connect | first | fu1 | fu2 | fu3 | reply | meeting
   - status: drafted | sent | replied | bounced | meeting_booked | meeting_held | unsubscribed
-  - reply_class: interested | meeting_request | objection | not_now | referral | wrong_person | unsubscribe | out_of_office | bounce
+  - reply_class: interested | meeting_request | objection | not_now | referral | wrong_person | unsubscribe | unsubscribe_suspected | out_of_office | bounce
 - `log/signals.csv`: `ts,source,source_type,url,snapshot,company_text,account,match_conf,signal,status,run`
   - status: linked | review | new_lead | dropped | rejected
 - `log/review.csv`: `ts,signal_row,company_text,candidates,decision,decided_by,decided_on`
@@ -373,7 +373,7 @@ phone:               # business number given by the contact; source required
 lang: en             # preferred language for outreach
 whatsapp_opt_in: false
 source:
-status: active        # active | left | do_not_contact
+status: active        # active | left | do_not_contact | unsubscribe_suspected (held, rep to confirm)
 updated:
 ---
 # {name}

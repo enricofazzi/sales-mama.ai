@@ -1245,7 +1245,10 @@ def t_send(r: Runner) -> None:
                 ("late opt-out of the recipient",
                  lambda: sup_file.write_text(orig[sup_file] + "rachel@harbourlightfoods.example,email,unsubscribe,mei,"
                                              "2026-11-03\n", encoding="utf-8"), "suppressed_email"),
-                ("list removed", lambda: sup_file.unlink(), "suppression_state_unavailable")):
+                ("list removed", lambda: sup_file.unlink(), "suppression_state_unavailable"),
+                ("possible opt-out held (unsubscribe_suspected)",
+                 lambda: sp("suppress.py", "--suspect", "--email", "rachel@harbourlightfoods.example"),
+                 "unsubscribe_suspected")):
             mc.write_text(sup_file, orig[sup_file])
             p0 = preview()
             sent_before = sum(1 for t in mc.load_touches(root) if t.get("status") == "sent")
@@ -1264,6 +1267,7 @@ def t_send(r: Runner) -> None:
                      and any(reason in x for x in res0.get("detail", [])) and sent_after == sent_before
                      and not calls, f"{res0} sent {sent_before}->{sent_after} calls={calls}")
         mc.write_text(sup_file, orig[sup_file])
+        mc.write_text(con, orig[con])
         mc.update_frontmatter(root / "reps" / "mei.md", {"daily_quota": 0})
         p = preview()
         code, d = send(p["id"])
@@ -2009,6 +2013,97 @@ def t_suppress(r: Runner) -> None:
     finally:
         for p, t in orig.items():
             mc.write_text(p, t)
+        (r.root / "draft.txt").unlink(missing_ok=True)
+
+
+W2_OPT_OUTS = ("Tolong keluarkan saya dari senarai anda", "Jangan hantar emel lagi", "请不要再给我发邮件",
+               "Mujhe aur message mat bhejo")
+
+
+def t_unsub_multilingual(r: Runner) -> None:
+    """Opt-outs in MS/ZH/HI/TA/Singlish block sending; a possible one is held, not suppressed (roadmap 1.8)."""
+    code, out, err = r.py("classify_reply.py", "--unsub-csv", "evals/labeled_unsubscribe.csv")
+    d = _json(out)
+    langs = ", ".join(f"{k} {v.get('blocked', 0)}/{v.get('positives', 0)}" for k, v in d.get("by_lang", {}).items())
+    r.record("classify_reply: seed opt-out recall 100% (unsubscribe or suspected), 0 false full unsubscribe",
+             code == 0 and d.get("n", 0) >= 80 and d.get("recall") == 1 and d.get("false_unsubscribe") == 0,
+             f"{langs}; missed {d.get('missed')}; false {d.get('false_unsubscribe_rows')}", out + err)
+
+    def cls(text: str) -> str:
+        return _json(r.py("classify_reply.py", "--text", text)[1]).get("class", "")
+    got = {t: cls(t) for t in W2_OPT_OUTS}
+    r.record("classify_reply: the 4 W2 opt-outs (MS, ZH, Hinglish) are not missed",
+             all(c in ("unsubscribe", "unsubscribe_suspected") for c in got.values()), str(got))
+    stop_by = {t: cls(t) for t in ("Stop by our office next week for a demo", "Please don't hesitate to call",
+                                   "Don't send the invoice yet, the PO is pending", "Jangan risau, saya balas esok",
+                                   "不要再犹豫了，我们下周见", "Chinta mat karo, kal call karunga", "Kavalai vendaam")}
+    r.record("classify_reply: 'Stop by our office' and other traps are not unsubscribe",
+             all(c not in ("unsubscribe", "unsubscribe_suspected") for c in stop_by.values()), str(stop_by))
+    weak = {t: cls(t) for t in ("Jangan hantar", "mat bhejo", "anuppa vendaam", "不要再发")}
+    r.record("classify_reply: bare 'jangan hantar' / 'mat bhejo' / 'anuppa vendaam' / '不要再发' -> suspected",
+             all(c == "unsubscribe_suspected" for c in weak.values()), str(weak))
+
+    con = r.root / "wiki" / "contacts" / "rachel-goh-harbourlight-foods.md"
+    hl = r.root / "wiki" / "accounts" / "harbourlight-foods.md"
+    sup = r.root / "wiki" / "suppression.csv"
+    email = "rachel@harbourlightfoods.example"
+    orig = {p: mc.read_text(p) for p in (con, hl, sup)}
+
+    def refused() -> list[str]:
+        code_, out_, _ = r.py("draft_check.py", "--account", "harbourlight-foods", "--contact",
+                              "rachel-goh-harbourlight-foods", "--step", "reply", "--file", str(r.root / "draft.txt"),
+                              email=MEI)
+        return [c["check"] for c in _json(out_).get("checks", []) if not c["ok"]]
+
+    def act(text: str) -> str:  # what mama-replies step 6 does with the class
+        c = cls(text)
+        if c == "unsubscribe":
+            r.py("suppress.py", "--email", email, email=MEI)
+        elif c == "unsubscribe_suspected":
+            r.py("suppress.py", "--suspect", "--email", email, email=MEI)
+        return c
+
+    def restore() -> None:
+        for p, t in orig.items():
+            mc.write_text(p, t)
+    mc.write_text(r.root / "draft.txt", DRAFT_OK)
+    try:
+        before = refused()
+        bad = []
+        for text in W2_OPT_OUTS:
+            restore()
+            c = act(text)
+            if "status" not in refused():
+                bad.append(f"{text[:20]}… ({c}) not blocked")
+        r.record("unsubscribe: each W2 reply -> the next draft to that contact is refused",
+                 not bad and "status" not in before, "; ".join(bad) or f"before: {before}")
+        restore()
+        act("Stop by our office next week for a demo")
+        r.record("unsubscribe: 'Stop by our office' -> not suppressed, contact still draftable",
+                 mc.read_text(sup) == orig[sup] and "status" not in refused()
+                 and "suppression" not in refused())
+        restore()
+        c = act("Jangan hantar")
+        held = mc.read_page(con, r.root).meta.get("status")
+        code, out, _ = r.py("suppress.py", "--pending", email=MEI)
+        r.record("unsubscribe_suspected: contact held (draft refused), suppression.csv untouched, listed as pending",
+                 c == "unsubscribe_suspected" and held == "unsubscribe_suspected" and "status" in refused()
+                 and mc.read_text(sup) == orig[sup] and "rachel-goh-harbourlight-foods" in out,
+                 f"class {c}, status {held}")
+        r.py("suppress.py", "--clear-suspect", "--email", email, email=MEI)
+        r.record("unsubscribe_suspected: rep clears it -> active again, draftable, no suppression row",
+                 mc.read_page(con, r.root).meta.get("status") == "active" and "status" not in refused()
+                 and mc.read_text(sup) == orig[sup])
+        r.py("suppress.py", "--suspect", "--email", email, email=MEI)
+        code, out, _ = r.py("suppress.py", "--email", email, email=MEI)
+        rows = [x for x in mc.read_csv(sup) if x["value"] == email]
+        r.record("unsubscribe_suspected: rep confirms -> suppression row + do_not_contact",
+                 code == 0 and len(rows) == 1 and mc.read_page(con, r.root).meta.get("status") == "do_not_contact",
+                 out)
+        code, out, _ = r.py("suppress.py", "--suspect", "--email", "nobody@nowhere.example", email=MEI)
+        r.record("unsubscribe_suspected: no contact page -> exit 1 (rep must decide now)", code == 1, out)
+    finally:
+        restore()
         (r.root / "draft.txt").unlink(missing_ok=True)
 
 
@@ -2809,7 +2904,7 @@ def main(argv: list[str] | None = None) -> int:
         setup(src, root)
         sys.path.insert(0, str(root / "scripts"))
         for test in (t_help, t_no_presentation, t_frontmatter, t_guard, t_lint, t_lint_secrets, t_find, t_index, t_books, t_session,
-                     t_sync, t_skills, t_ingest, t_fetch, t_resolve, t_score, t_recommend, t_eval, t_eval_suites, t_draft_check, t_send, t_rep_digest, t_telegram, t_telegram_demo, t_company_check, t_company_analytics, t_classify, t_suppress, t_suppression_spec, t_claim, t_claim_race, t_allocate,
+                     t_sync, t_skills, t_ingest, t_fetch, t_resolve, t_score, t_recommend, t_eval, t_eval_suites, t_draft_check, t_send, t_rep_digest, t_telegram, t_telegram_demo, t_company_check, t_company_analytics, t_classify, t_suppress, t_unsub_multilingual, t_suppression_spec, t_claim, t_claim_race, t_allocate,
                      t_weekly, t_crm_update, t_appointments, t_busy, t_doctor, t_hooks):
             try:
                 test(runner)

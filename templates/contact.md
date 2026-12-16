@@ -13,7 +13,7 @@ whatsapp_opt_in: false
 whatsapp_opt_in_date:    # YYYY-MM-DD the contact opted in
 whatsapp_opt_in_source:  # raw/ file recording the opt-in (form, email, signed note)
 source:
-status: active        # active | left | do_not_contact
+status: active        # active | left | do_not_contact | unsubscribe_suspected (held, rep to confirm)
 updated:
 ---
 # {name}
