@@ -18,6 +18,10 @@ companydata | rocketreach | apollo
           Adds the vendor's hosted MCP server to YOUR Claude Code config (`claude mcp add --scope user`),
           never to the repo. CompanyData asks for an API key; RocketReach and Apollo sign in with OAuth
           (type /mcp, pick the server, Authenticate). Paid lookups ask before they run (.claude/settings.json).
+telegram  Manager only: the read-only Telegram rep companion (ADR-0011, proposed). `init` (type the
+          @BotFather token yourself: `! python3 scripts/connect.py telegram init`), `allow <rep> <id>`
+          after watching /start on the rep's phone, `revoke <rep>`, `pause` / `resume`, `status`.
+          Token, pairings and bot state live in ~/.config/sales-mama/, never in the repo.
 status    Sending switch, Gmail and WhatsApp state, template coverage and vendor MCP servers. No secrets printed.
 
 Connecting does not send anything. Sending needs knowledge/sending.yaml `enabled: true`
@@ -227,6 +231,60 @@ def connect_vendor(root: Path, name: str) -> int:
 
 
 # ----------------------------------------------------------------------------
+# Telegram rep companion (ADR-0011, proposed): manager only, files outside the repo
+# ----------------------------------------------------------------------------
+def connect_telegram(root: Path, args) -> int:
+    user = mc.current_user(root)
+    if not user or mc.norm(user.get("role")) != "manager":
+        print("Only the manager sets up the Telegram companion (pairing is done in person).")
+        return 1
+    sys.path.insert(0, str(root / "integrations" / "telegram"))
+    import admin as tg  # noqa: E402
+    cfg = tg.tgbot.config_dir().expanduser().resolve()
+    try:
+        cfg.relative_to(root.resolve())
+        print(f"the config folder {cfg} is inside the repo: token and pairings must live outside it")
+        return 1
+    except ValueError:
+        pass
+    reps = {r["id"]: r for r in mc.load_reps(root)}
+    try:
+        if args.tg_cmd == "init":
+            name = tg.init(tg.token_from_prompt())
+            print(f"Telegram bot @{name} saved outside the repo ({tg.tgbot.config_dir() / 'telegram.json'}).")
+            print("Next: each rep sends /start to the bot; you look at their phone and run "
+                  "`python3 scripts/connect.py telegram allow <rep> <id>`.")
+        elif args.tg_cmd == "allow":
+            if args.rep not in reps:
+                print(f"no reps/{args.rep}.md")
+                return 1
+            role = mc.norm(reps[args.rep].get("role")) or "rep"
+            if role == "inactive":
+                print(f"{args.rep} is inactive (reps/{args.rep}.md): not paired")
+                return 1
+            tg.allow(args.rep, args.telegram_id, role)
+            print(f"Paired {args.rep} ({role}) with Telegram ID {args.telegram_id}. They can now send /day.")
+        elif args.tg_cmd == "revoke":
+            n = tg.revoke(args.rep)
+            print(f"Revoked {n} Telegram pairing(s) for {args.rep}." if n else f"{args.rep} was not paired.")
+        elif args.tg_cmd in ("pause", "resume"):
+            tg.set_paused(args.tg_cmd == "pause")
+            print("Telegram companion paused." if args.tg_cmd == "pause" else "Telegram companion resumed.")
+        else:
+            s = tg.status()
+            print(f"Telegram companion: token {'set' if s['token'] else 'missing'}"
+                  + (f" (@{s['bot']})" if s["bot"] else "") + f" · {'PAUSED' if s['paused'] else 'active'}"
+                  + f" · bot {'running' if s['running'] else 'not running'} · state in {s['config']}")
+            print("  Paired: " + (", ".join(f"{r} ({role})" for r, role in s["paired"]) or "nobody"))
+            print("  Snapshots: " + (", ".join(f"{r} {t}" for r, t in s["snapshots"].items()) or "none yet")
+                  + f" (in {s['snapshot_dir']})")
+    except (ValueError, tg.TelegramError) as exc:
+        print(f"Telegram: {exc}")
+        return 1
+    return 0
+
+
+# ----------------------------------------------------------------------------
 # Status
 # ----------------------------------------------------------------------------
 def status(root: Path) -> dict:
@@ -263,6 +321,17 @@ def main(argv: list[str] | None = None) -> int:
     wsp.add_argument("--waba-id")
     for v in ("companydata", "rocketreach", "apollo"):
         sub.add_parser(v, help=f"add the {v} MCP server for /company-check (your user config)")
+    tg = sub.add_parser("telegram", help="manager: the read-only Telegram rep companion (ADR-0011, proposed)")
+    tgs = tg.add_subparsers(dest="tg_cmd", required=True)
+    tgs.add_parser("init", help="save the bot token from @BotFather (run with `!` so you type it)")
+    ta = tgs.add_parser("allow", help="pair a rep: the ID the bot showed on their phone after /start")
+    ta.add_argument("rep")
+    ta.add_argument("telegram_id")
+    tr = tgs.add_parser("revoke", help="unpair a rep (takes effect on the bot's next message)")
+    tr.add_argument("rep")
+    tgs.add_parser("pause", help="kill switch: no replies or digests")
+    tgs.add_parser("resume", help="undo pause")
+    tgs.add_parser("status", help="token set?, paired reps, snapshot ages, pause (no secrets)")
     st = sub.add_parser("status", help="show what is connected (no secrets)")
     st.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -280,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
         return connect_whatsapp(root, args.phone_number_id, args.waba_id)
     if args.cmd in ("companydata", "rocketreach", "apollo"):
         return connect_vendor(root, args.cmd)
+    if args.cmd == "telegram":
+        return connect_telegram(root, args)
     s = status(root)
     if args.json:
         print(json.dumps(s, indent=2))

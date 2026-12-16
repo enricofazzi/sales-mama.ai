@@ -1298,6 +1298,369 @@ def t_send(r: Runner) -> None:
         draft.unlink(missing_ok=True)
 
 
+def _tg_run(r: "Runner", script: Path, *args: str, email: str | None = None, **extra) -> tuple[int, str]:
+    env = r.env(email, **extra)
+    proc = subprocess.run([sys.executable, str(script), *args], cwd=str(r.root), capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", env=env, timeout=300)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+TG_NOW = "2026-11-03 09:00"  # Tuesday, inside the 08:30-11:00 SGT digest window
+TG_CONFIG = "pilot: [mei, arun, grace]\nnames:\n  harbourlight-foods: Harbourlight Foods\n"
+
+
+def _tg_fixtures(root: Path) -> list[Path]:
+    """Appointments, drafts and the manager's approved names; returns the files to delete afterwards."""
+    appt = root / "log" / "appointments.csv"
+    rows = [  # ts,id,rep,account,contact,kind,title,starts,ends,tz,location,status,source,ref,by
+        "2026-11-01 10:00,apt-1,mei,harbourlight-foods,,meeting,Pilot,2026-11-03T14:00:00+08:00,"
+        "2026-11-03T14:30:00+08:00,Asia/Singapore,Tampines,confirmed,rep,,mei",
+        "2026-11-01 10:00,apt-2,mei,nimbus-clinics,,call,Intro,2026-11-03T11:00:00+08:00,"
+        "2026-11-03T11:30:00+08:00,Asia/Singapore,,tentative,rep,,mei",
+        "2026-11-01 10:00,apt-3,mei,lumen-logistics,,call,Not hers,2026-11-03T12:00:00+08:00,"
+        "2026-11-03T12:30:00+08:00,Asia/Singapore,,confirmed,rep,,mei",
+        "2026-11-01 10:00,apt-4,mei,harbourlight-foods,,call,Old,2026-11-03T16:00:00+08:00,"
+        "2026-11-03T16:30:00+08:00,Asia/Singapore,,confirmed,rep,,mei",
+        "2026-11-02 10:00,apt-4,mei,harbourlight-foods,,call,Old,2026-11-03T16:00:00+08:00,"
+        "2026-11-03T16:30:00+08:00,Asia/Singapore,,cancelled,rep,,mei",
+    ]
+    mc.write_text(appt, ",".join(mc.APPOINTMENT_FIELDS) + "\n" + "\n".join(rows) + "\n")
+    drafts = root / "log" / "drafts"
+    drafts.mkdir(parents=True, exist_ok=True)
+    names = root / "knowledge" / "telegram.yaml"
+    mc.write_text(names, TG_CONFIG)
+    made = [appt, names]
+    for name, meta in (("tg-1", "rep: mei\naccount: harbourlight-foods\ncontact: rachel-goh-harbourlight-foods\n"
+                                "step: fu2\nchannel: email\n"),
+                       ("tg-2", "rep: mei\naccount: nimbus-clinics\nstep: first\nchannel: email\nsent_ref: gmail:x\n"),
+                       ("tg-3", "rep: mei\naccount: lumen-logistics\nstep: first\nchannel: email\n"),
+                       ("tg-4", "rep: mei\naccount: harbourlight-foods\ncontact: rachel-goh-harbourlight-foods\n"
+                                "step: reply\nchannel: email\n"),
+                       ("tg-5", "rep: mei\naccount: harbourlight-foods\nstep: fu3\nchannel: whatsapp\n"),
+                       ("tg-6", "rep: mei\naccount: harbourlight-foods\nstep: fu3\nchannel: email\nref: r-sent-by-hand\n")):
+        p = drafts / f"2026-11-03-{name}.md"
+        mc.write_text(p, f"---\ntype: draft\n{meta}---\nHi Rachel, call me on +65 9123 4567\n")
+        made.append(p)
+    touches = root / "log" / "touches.csv"
+    made_touch = mc.read_text(touches)
+    mc.write_text(touches, made_touch + "2026-11-02 09:00,mei,harbourlight-foods,rachel-goh-harbourlight-foods,email,"
+                  "fu3,,,sent,,gmail:r-sent-by-hand\n")
+    _TG_RESTORE[touches] = made_touch
+    return made
+
+
+_TG_RESTORE: dict = {}
+
+
+def _tg_cleanup(made: list[Path]) -> None:
+    for p in made:
+        p.unlink(missing_ok=True)
+    for p, text in _TG_RESTORE.items():
+        mc.write_text(p, text)
+    _TG_RESTORE.clear()
+
+
+def t_rep_digest(r: Runner) -> None:
+    """rep_digest.py: owner-scoped, allowlisted snapshots written outside the repo (ADR-0011)."""
+    root = r.root
+    out = root.parent / "tg-config" / "telegram" / "snapshots"
+    made = _tg_fixtures(root)
+    try:
+        code, text = _tg_run(r, root / "scripts" / "rep_digest.py", "--all", "--out", str(out), "--names",
+                             MAMA_NOW=TG_NOW)
+        snaps = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in out.glob("*.json")}
+        mei, arun = snaps.get("mei", {}), snaps.get("arun", {})
+        mc_ = mei.get("counts", {})
+        r.record("rep_digest: one snapshot per person, outside the repo", code == 0 and set(snaps) == {
+            "mei", "arun", "grace"} and not list(out.glob(".*.tmp")), text[-400:])
+        r.record("rep_digest: mei's counts (due 1, overdue 1; 2 email drafts: WhatsApp and hand-sent ones out)",
+                 (mc_.get("due_today"), mc_.get("overdue"), mc_.get("drafts_to_review")) == (1, 1, 2), str(mc_))
+        r.record("rep_digest: meetings = live rows of mine on accounts I own (cancelled and other owner out)",
+                 (mc_.get("meetings_today"), mc_.get("meetings_tentative")) == (1, 1)
+                 and mei.get("next_meeting") == {"time": "11:00", "status": "tentative", "company": ""}
+                 and mei.get("flags") == [], str(mei.get("next_meeting")))
+        r.record("rep_digest: names only from knowledge/telegram.yaml `names:`; others counted, not named",
+                 mei.get("names", {}).get("due_today") == ["Harbourlight Foods"]
+                 and mei["names"]["drafts_to_review"] == ["Harbourlight Foods"]
+                 and mc_.get("overdue") == 1 and mei["names"]["overdue"] == []
+                 and "Nimbus" not in json.dumps(mei) and "Lumen" not in json.dumps(snaps),
+                 str(mei.get("names")) + str(arun.get("names")))
+        r.record("rep_digest: a rep whose accounts are all in non-live markets (IN, MY) gets zero counts",
+                 arun.get("counts", {}).get("due_today") == 0 and arun.get("counts", {}).get("meetings_today") == 0,
+                 str(arun.get("counts")))
+        blob = json.dumps(snaps)
+        r.record("rep_digest: no contact names, emails, phones, locations or slugs in any snapshot",
+                 not re.search(r"@|\+65|9123|Rachel|rachel|Tampines|harbourlight-foods|nimbus-clinics|Pte Ltd", blob),
+                 blob[:300])
+        code, text = _tg_run(r, root / "scripts" / "rep_digest.py", "--rep", "mei", "--out", str(out),
+                             MAMA_NOW=TG_NOW)
+        plain = json.loads((out / "mei.json").read_text(encoding="utf-8"))
+        r.record("rep_digest: without --names only counts and the meeting time",
+                 code == 0 and plain["names"] == {} and plain["next_meeting"]["company"] == "", str(plain)[:300])
+        code, text = _tg_run(r, root / "scripts" / "rep_digest.py", "--all", "--out", str(root / "log" / "x"))
+        r.record("rep_digest: --out inside the repo is refused", code == 1 and "inside the repo" in text, text[-200:])
+        code, text = _tg_run(r, root / "scripts" / "rep_digest.py", "--all", "--out", str(out),
+                             "--require-clean-upstream", MAMA_NOW=TG_NOW)
+        r.record("rep_digest: --require-clean-upstream refuses a checkout without a clean upstream",
+                 code == 1 and "not publishing" in text, text[-200:])
+        # Pilot roster: someone dropped from it gets no snapshot, and their old file is deleted.
+        cfgfile = root / "knowledge" / "telegram.yaml"
+        mc.write_text(cfgfile, TG_CONFIG.replace("pilot: [mei, arun, grace]", "pilot: [mei, grace]"))
+        mc.write_text(out / "allow.json", '{"users": {}}')  # --out pointed at the control folder by mistake
+        c0, t0 = _tg_run(r, root / "scripts" / "rep_digest.py", "--all", "--out", str(out), MAMA_NOW=TG_NOW)
+        survived = (out / "allow.json").exists() and (out / "arun.json").exists()
+        (out / "allow.json").unlink(missing_ok=True)
+        r.record("rep_digest: a folder holding bot control files is refused and left untouched",
+                 c0 == 1 and "control files" in t0 and survived, t0[-200:])
+        code, text = _tg_run(r, root / "scripts" / "rep_digest.py", "--all", "--out", str(out), MAMA_NOW=TG_NOW)
+        c2, t2 = _tg_run(r, root / "scripts" / "rep_digest.py", "--rep", "arun", "--out", str(out), MAMA_NOW=TG_NOW)
+        r.record("rep_digest: only the pilot roster; a dropped rep's snapshot is deleted and --rep refused",
+                 code == 0 and not (out / "arun.json").exists() and (out / "mei.json").exists() and c2 == 1,
+                 text[-200:] + t2[-200:])
+        mc.write_text(cfgfile, TG_CONFIG)
+        # Only live markets: an account of mine in a market that is not live is left out.
+        nimbus = root / "wiki" / "accounts" / "nimbus-clinics.md"
+        before = mc.read_text(nimbus)
+        mc.update_frontmatter(nimbus, {"market": "MY"})
+        code, text = _tg_run(r, root / "scripts" / "rep_digest.py", "--rep", "mei", "--out", str(out), "--names",
+                             MAMA_NOW=TG_NOW)
+        my = json.loads((out / "mei.json").read_text(encoding="utf-8"))
+        mc.write_text(nimbus, before)
+        r.record("rep_digest: accounts outside markets.yaml `live` are not in the snapshot",
+                 my["counts"]["overdue"] == 0 and my["counts"]["meetings_tentative"] == 0, str(my["counts"]))
+        # repo_state on a real clone: clean at upstream = ok; untracked file or local commit = refused.
+        sys.path.insert(0, str(root / "scripts"))
+        import rep_digest as rd
+        g = root.parent / "tg-git"
+        shutil.rmtree(g, ignore_errors=True)
+        (g / "origin.git").mkdir(parents=True)
+        r.git("init", "--bare", "-q", cwd=g / "origin.git")
+        r.git("clone", "-q", str(g / "origin.git"), str(g / "clone"), cwd=g)
+        mc.write_text(g / "clone" / "a.md", "x\n")
+        for args in (["add", "a.md"], ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "a"],
+                     ["push", "-q", "origin", "HEAD"]):
+            r.git(*args, cwd=g / "clone")
+        r.git("branch", "-q", "--set-upstream-to", "origin/" + r.git("rev-parse", "--abbrev-ref", "HEAD",
+                                                                     cwd=g / "clone")[1].strip(), cwd=g / "clone")
+        ok_state = rd.repo_state(g / "clone")[1]
+        mc.write_text(g / "clone" / "new-account.md", "x\n")
+        untracked = rd.repo_state(g / "clone")[1]
+        (g / "clone" / "new-account.md").unlink()
+        r.git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "b",
+              cwd=g / "clone")
+        ahead = rd.repo_state(g / "clone")[1]
+        shutil.rmtree(g, ignore_errors=True)
+        r.record("rep_digest: publishes only from a clean checkout exactly at its upstream",
+                 ok_state == "" and "untracked" in untracked and "upstream" in ahead, f"{ok_state!r} {untracked!r} {ahead!r}")
+        # Appointment history out of order (two clones merged with merge=union): withheld, flagged.
+        appt = root / "log" / "appointments.csv"
+        mc.write_text(appt, mc.read_text(appt) + "2026-10-30 10:00,apt-2,mei,nimbus-clinics,,call,Intro,"
+                      "2026-11-03T11:00:00+08:00,2026-11-03T11:30:00+08:00,Asia/Singapore,,confirmed,rep,,mei\n"
+                      "2026-11-01 10:00,apt-1,mei,harbourlight-foods,,meeting,Pilot,2026-11-03T15:00:00+08:00,"
+                      "2026-11-03T15:30:00+08:00,Asia/Singapore,Tampines,rescheduled,rep,,mei\n")
+        code, text = _tg_run(r, root / "scripts" / "rep_digest.py", "--rep", "mei", "--out", str(out), "--names",
+                             MAMA_NOW=TG_NOW)
+        amb = json.loads((out / "mei.json").read_text(encoding="utf-8"))
+        r.record("rep_digest: out-of-order or same-minute conflicting appointment rows are flagged, not counted",
+                 amb["flags"] == ["appointments_ambiguous"] and amb["counts"]["meetings_tentative"] == 0
+                 and amb["counts"]["meetings_today"] == 0 and amb["next_meeting"] is None,
+                 str(amb["flags"]) + str(amb["counts"]))
+        sys.path.insert(0, str(root / "integrations" / "telegram"))
+        import schema as tg_schema
+        good = snaps["mei"]
+        bad = [dict(good, contact_email="x@y.example"),
+               dict(good, names={"due_today": ["jane@acme.example"]}),
+               dict(good, names={"due_today": ["harbourlight-foods"]}),
+               dict(good, names={"due_today": ["Call +65 9123 4567"]}),
+               dict(good, repo_checked="<b>Rachel</b>"), dict(good, generated_at="yesterday"),
+               dict(good, role="admin"), dict(good, flags=["anything"]), dict(good, counts=dict(mc_, due_today=-1))]
+        r.record("schema: extra keys, emails, slugs, phones, bad times/roles/flags and counts are rejected",
+                 all(tg_schema.validate_snapshot(b, "mei") for b in bad)
+                 and not tg_schema.validate_snapshot(good, "mei")
+                 and tg_schema.validate_snapshot(good, "arun") == ["wrong_rep"]
+                 and not any("Rachel" in p for b in bad for p in tg_schema.validate_snapshot(b, "mei")), "")
+    finally:
+        _tg_cleanup(made)
+
+
+def t_telegram(r: Runner) -> None:
+    """integrations/telegram/bot.py on the fake transport: private, paired, read-only (ADR-0011)."""
+    root = r.root
+    cfg = root.parent / "tg-config"
+    bot_py = root / "integrations" / "telegram" / "bot.py"
+    upd, log = cfg / "updates.json", cfg / "sent.jsonl"
+    base = {"MAMA_CONFIG_DIR": str(cfg), "MAMA_TELEGRAM_TRANSPORT": "fake", "MAMA_FAKE_TELEGRAM_UPDATES": str(upd),
+            "MAMA_FAKE_TELEGRAM_LOG": str(log), "MAMA_TELEGRAM_PACE": "0", "MAMA_NOW": TG_NOW,
+            "TELEGRAM_BOT_TOKEN": "123456789:AA" + "f" * 33}
+    made = _tg_fixtures(root)
+    snapdir = cfg / "telegram" / "snapshots"
+
+    def msg(uid: int, n: int, text: str | None = "/day", chat: dict | None = None, **extra) -> dict:
+        m = {"message_id": n, "from": {"id": uid, "is_bot": False, "first_name": "x"},
+             "chat": chat or {"id": uid, "type": "private"}, "date": 0, **extra}
+        if text is not None:
+            m["text"] = text
+        return {"update_id": n, "message": m}
+
+    def run(updates: list[dict], **extra) -> list[dict]:
+        mc.write_text(upd, json.dumps(updates))
+        before = log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+        code, text = _tg_run(r, bot_py, "--once", **{**base, **extra})
+        after = log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+        if code != 0:
+            raise RuntimeError(f"bot exit {code}: {text[-400:]}")
+        return [json.loads(x) for x in after[len(before):]]
+
+    def connect(*args: str, email: str = GRACE) -> tuple[int, str]:
+        return _tg_run(r, root / "scripts" / "connect.py", "telegram", *args, email=email, **base)
+
+    try:
+        _tg_run(r, root / "scripts" / "rep_digest.py", "--all", "--out", str(snapdir), "--names", MAMA_NOW=TG_NOW)
+        code, text = connect("allow", "mei", "1001", email=MEI)
+        r.record("telegram: only the manager can pair", code == 1 and "Only the manager" in text, text[-200:])
+        codes = [connect("init")[0], connect("allow", "mei", "1001")[0], connect("allow", "arun", "1002")[0],
+                 connect("allow", "grace", "1003")[0]]
+        c1, t1 = connect("allow", "nobody", "1004")
+        c2, t2 = connect("allow", "arun", "1001")
+        r.record("telegram: manager pairs by numeric ID; unknown rep and an ID already paired are refused",
+                 codes == [0, 0, 0, 0] and c1 == 1 and c2 == 1 and "revoke mei" in t2, str(codes) + t1[-100:] + t2[-100:])
+        mc.write_text(cfg / "telegram" / "bot.lock", "12345\n")  # left behind by a killed bot
+        out = run([msg(2000, 1, "/start"), msg(1001, 2), msg(1002, 3),
+                   msg(1001, 4, "/day", chat={"id": -500, "type": "group"}),
+                   msg(1001, 5, "/day", forward_origin={"type": "user"}), msg(1001, 6, None, photo=[{"file_id": "x"}]),
+                   msg(2000, 7, "/day"), {"update_id": 8, "message": {"message_id": 8, "from": {"id": 3000, "is_bot": True},
+                                                                       "chat": {"id": 3000, "type": "private"}, "text": "/day"}}])
+        by = {}
+        for o in out:
+            by.setdefault(o["chat_id"], []).append(o["text"])
+        r.record("telegram: a stale lock file does not stop the bot (OS lock); strangers get only their ID",
+                 len(by.get(2000, [])) == 1 and "Your Telegram ID is 2000" in by[2000][0] and 3000 not in by
+                 and -500 not in by, str(by.get(2000)))
+        mei_day = next((t for t in by.get(1001, []) if t.startswith("Your day")), "")
+        arun_day = next((t for t in by.get(1002, []) if t.startswith("Your day")), "")
+        r.record("telegram: /day shows the paired rep's own snapshot only",
+                 "Due today: 1 (Harbourlight Foods)" in mei_day and "Drafts to review: 2" in mei_day
+                 and "- Overdue: 1\n" in mei_day and "next 11:00 (tentative)" in mei_day
+                 and "Lumen" not in mei_day and "Due today: 0" in arun_day and "Harbourlight" not in arun_day
+                 and "/mama-day" in mei_day, mei_day + " || " + arun_day)
+        r.record("telegram: forwarded messages and photos are refused with a fixed text",
+                 sum(1 for t in by.get(1001, []) if t.startswith("I only read /day")) == 2, str(by.get(1001)))
+        digests = [o for o in out if o["text"].startswith("Good morning")]
+        r.record("telegram: one counts-only digest per paired person in the morning window",
+                 sorted(o["chat_id"] for o in digests) == [1001, 1002, 1003]
+                 and not any("Harbourlight" in o["text"] or "Nimbus" in o["text"] for o in digests), str(digests)[:300])
+        again = run([msg(2000, 1, "/start"), msg(1001, 2)])
+        r.record("telegram: restart replays nothing (offset saved) and sends no second digest", again == [],
+                 str(again))
+        # Kill switch: from the CLI while the bot keeps its state, and from the phone mid-batch.
+        connect("pause")
+        out = run([msg(1002, 19), msg(1003, 20, "/pause", date=4102444700), msg(1003, 21, "/resume", date=4102444800)])
+        still = (cfg / "telegram" / "PAUSED").exists()
+        connect("resume")
+        r.record("telegram: a CLI pause is lifted only by the CLI, even after a phone /pause then /resume",
+                 still and [o["chat_id"] for o in out] == [1003, 1003] and "resume there" in out[-1]["text"], str(out))
+        out = run([msg(1002, 22), msg(1003, 23, "/pause"), msg(1002, 24, "/pause")])
+        r.record("telegram: /pause later in the same batch still blocks the earlier queued /day",
+                 [o["chat_id"] for o in out] == [1003] and "Paused" in out[0]["text"], str(out))
+        out = run([msg(1003, 25, "/resume", date=4102444800, forward_origin={"type": "user"})])
+        r.record("telegram: a forwarded /resume does not lift the pause",
+                 out == [] and (cfg / "telegram" / "PAUSED").exists(), str(out))
+        out = run([msg(1003, 26, "/resume", date=4102444800), msg(1002, 27)], MAMA_NOW="2026-11-03 09:30")
+        r.record("telegram: only the manager resumes; a snapshot older than 15 min is not shown",
+                 len(out) == 2 and out[0]["chat_id"] == 1003 and "temporarily unavailable" in out[1]["text"],
+                 str(out))
+        code, _ = connect("revoke", "mei")
+        out = run([msg(1001, 28)])
+        r.record("telegram: after revoke the rep gets no answer", code == 0 and out == [], str(out))
+        out = run([msg(1002, 29)], MAMA_FAKE_TELEGRAM_429="1")
+        r.record("telegram: a short 429 is retried once after retry_after", len(out) == 1
+                 and out[0]["text"].startswith("Your day"), str(out))
+        out = run([msg(1002, 30)], MAMA_FAKE_TELEGRAM_429="1", MAMA_FAKE_TELEGRAM_RETRY_AFTER="120")
+        r.record("telegram: a long 429 is dropped, not retried early", out == [], str(out))
+        # Poisoned snapshot: nothing of it reaches the chat or the log.
+        good = json.loads((snapdir / "arun.json").read_text(encoding="utf-8"))
+        mc.write_text(snapdir / "arun.json", json.dumps(dict(good, repo_checked="Rachel +6591234567")))
+        out = run([msg(1002, 31)])
+        mc.write_text(snapdir / "arun.json", json.dumps(good))
+        r.record("telegram: a poisoned snapshot gives 'unavailable' without echoing it",
+                 len(out) == 1 and "temporarily unavailable" in out[0]["text"] and "Rachel" not in out[0]["text"],
+                 str(out))
+        # Next weekday: a digest whose send times out is never resent.
+        nxt = {"MAMA_NOW": "2026-11-04 09:00"}
+        _tg_run(r, root / "scripts" / "rep_digest.py", "--all", "--out", str(snapdir), **nxt)
+        out = run([], MAMA_FAKE_TELEGRAM_TIMEOUT="1", **nxt)
+        out2 = run([], **nxt)
+        state = json.loads((cfg / "telegram" / "state.json").read_text(encoding="utf-8"))
+        r.record("telegram: a digest send that timed out (maybe delivered) is never resent",
+                 out2 == [] and state["digests"].get("arun:1002:2026-11-04") == "uncertain", str(out) + str(out2))
+        # Rebind during a retry: the old rep's answer must not reach the new binding.
+        sys.path.insert(0, str(root / "integrations" / "telegram"))
+        import bot as tgbot
+        import admin as tgadmin
+        from transport import TelegramError as TgErr
+        os.environ["MAMA_CONFIG_DIR"] = str(cfg)
+        try:
+            sent = []
+
+            class Flaky:
+                calls = 0
+
+                def send_message(self, chat_id, text):
+                    Flaky.calls += 1
+                    if Flaky.calls == 1:
+                        tgadmin.revoke("arun")
+                        tgadmin.allow("mei", "1002")
+                        raise TgErr("429", retry_after=1)
+                    sent.append((chat_id, text))
+
+            b = tgbot.Bot(cfg, Flaky(), pace=0)
+            res = b._send({"chat": 1002, "rep": "arun", "kind": "reply", "text": "arun's day"})
+            Flaky.calls = 0
+            sent.clear()
+
+            class PauseMidway:
+                calls = 0
+
+                def send_message(self, chat_id, text):
+                    PauseMidway.calls += 1
+                    if PauseMidway.calls == 1:
+                        tgbot.set_paused(cfg, True)
+                        raise TgErr("429", retry_after=1)
+                    sent.append((chat_id, text))
+
+            b2 = tgbot.Bot(cfg, PauseMidway(), pace=0)
+            res2 = b2._send({"chat": 1002, "rep": "mei", "kind": "reply", "text": "mei's day"})
+            tgbot.set_paused(cfg, False)
+            past = tgbot.now_sgt() - tgbot.dt.timedelta(minutes=1)
+            res3 = b2._send({"chat": 1002, "rep": "mei", "kind": "reply", "text": "old", "expires": past})
+        finally:
+            os.environ.pop("MAMA_CONFIG_DIR", None)
+        r.record("telegram: an ID rebound during a retry never gets the previous rep's answer",
+                 res == "blocked", f"{res}")
+        r.record("telegram: a pause set while a send waits on a 429 blocks the retry; aged data is not sent",
+                 res2 == "blocked" and res3 == "blocked" and sent == [], f"{res2} {res3} {sent}")
+        code, text = _tg_run(r, bot_py, "--once", **{**base, "MAMA_FAKE_TELEGRAM_POLL": "unauthorized"})
+        r.record("telegram: a rejected token stops the bot with a fixed message (no retry loop)",
+                 code == 2 and "rejected the bot token" in text and "AA" not in text, text[-200:])
+        sent_all = log.read_text(encoding="utf-8")
+        r.record("telegram: nothing sent ever holds an email, phone, contact name, slug or location",
+                 not re.search(r"@|\+65|9123|Rachel|Tampines|harbourlight-foods|nimbus-clinics|lumen-logistics",
+                               sent_all), sent_all[:300])
+        botlog = (cfg / "telegram" / "bot.log").read_text(encoding="utf-8")
+        r.record("telegram: the bot log has fixed codes only, no message text or snapshot content",
+                 not re.search(r"Your day|Good morning|Harbourlight|Rachel|\+65", botlog), botlog[-300:])
+        import guard
+        token = "123456789:AA" + "b" * 32 + "-"
+        r.record("guard: a Telegram bot token (even ending in '-') or telegram*.json is a secret",
+                 bool(guard.SECRET_RE.search(f"token={token}")) and bool(guard.SECRET_NAME_RE.search("x/telegram.json"))
+                 and not guard.SECRET_RE.search("meeting at 2026-11-03 09:00"), "")
+    except Exception as exc:  # noqa: BLE001
+        r.record("telegram: crashed", False, f"{type(exc).__name__}: {exc}")
+    finally:
+        _tg_cleanup(made)
+        shutil.rmtree(cfg, ignore_errors=True)
+
+
 def t_company_check(r: Runner) -> None:
     """registry_data.py + company_check.py on fictional fixtures (examples/demo/company-check/fixtures)."""
     root = r.root
@@ -2215,7 +2578,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.path.insert(0, str(root / "scripts"))
         for test in (t_help, t_no_presentation, t_frontmatter, t_guard, t_lint, t_lint_secrets, t_find, t_index, t_books, t_session,
                      t_sync, t_skills, t_ingest, t_fetch, t_resolve, t_score, t_recommend, t_eval,
-                     t_draft_check, t_send, t_company_check, t_company_analytics, t_classify, t_suppress, t_suppression_spec, t_claim, t_claim_race, t_allocate,
+                     t_draft_check, t_send, t_rep_digest, t_telegram, t_company_check, t_company_analytics, t_classify, t_suppress, t_suppression_spec, t_claim, t_claim_race, t_allocate,
                      t_weekly, t_crm_update, t_appointments, t_busy):
             try:
                 test(runner)

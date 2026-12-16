@@ -15,6 +15,7 @@
     "ask": [
       "Bash(python3 scripts/send.py --send *)",
       "Bash(python3 scripts/connect.py whatsapp *)",
+      "Bash(python3 scripts/connect.py telegram *)",
       "mcp__companydata__company_enrich",
       "mcp__companydata__field_lookup",
       "mcp__rocketreach__company_lookup",

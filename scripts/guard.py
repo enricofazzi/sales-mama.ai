@@ -45,16 +45,18 @@ from pathlib import Path, PureWindowsPath
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-PROTECTED_DIRS = ("knowledge/", "scripts/", "runner/", ".agents/", ".claude/", ".codex/")
+PROTECTED_DIRS = ("knowledge/", "scripts/", "runner/", "integrations/", ".agents/", ".claude/", ".codex/")
 PROTECTED_FILES = ("AGENTS.md", "CLAUDE.md")
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 CASE_INSENSITIVE_FS = sys.platform.startswith(("win", "darwin"))
 ROLE_MANAGER_RE = re.compile(r"""^\s*role\s*:\s*["']?manager\b""", re.M | re.I)
-SECRET_NAME_RE = re.compile(r"(^|/)(\.env(\.[^/]*)?|gmail\.json|whatsapp\.json|google-oauth-client[^/]*\.json|"
+SECRET_NAME_RE = re.compile(r"(^|/)(\.env(\.[^/]*)?|gmail\.json|whatsapp\.json|telegram[^/]*\.json|google-oauth-client[^/]*\.json|"
                             r"client_secret[^/]*\.json|[^/]*token[^/]*\.json)$", re.I)
-# Shared with lint.py: Google access token, Meta token, OAuth refresh token value, Google client secret, PEM key.
+# Shared with lint.py: Google access token, Meta token, OAuth refresh token value, Google client secret, PEM key,
+# Telegram bot token (<bot id>:<35 chars>, same shape as integrations/telegram/transport.py TOKEN_RE).
 SECRET_RE = re.compile(r"ya29\.[\w-]{20,}|EAA[A-Za-z0-9]{40,}|\"refresh_token\"\s*:\s*\"[^\"]{10,}\"|"
-                       r"GOCSPX-[\w-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+                       r"GOCSPX-[\w-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+                       r"(?<![\w])\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])")
 
 
 class Block(Exception):
