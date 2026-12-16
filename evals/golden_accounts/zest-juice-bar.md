@@ -1,5 +1,6 @@
 ---
 type: account
+as_of: '2026-11-02'
 id: zest-juice-bar
 name: Zest Juice Bar Pte Ltd
 market: SG

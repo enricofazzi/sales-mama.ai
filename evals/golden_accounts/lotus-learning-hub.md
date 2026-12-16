@@ -1,5 +1,6 @@
 ---
 type: account
+as_of: '2026-11-02'
 id: lotus-learning-hub
 name: Lotus Learning Hub Pte Ltd
 market: SG

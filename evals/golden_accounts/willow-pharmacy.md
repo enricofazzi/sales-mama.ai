@@ -1,5 +1,6 @@
 ---
 type: account
+as_of: '2026-11-02'
 id: willow-pharmacy
 name: Willow Pharmacy Pte Ltd
 market: SG

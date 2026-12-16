@@ -298,7 +298,9 @@ def check_recommendation(root: Path) -> Check:
     good, details = 0, []
     for gid, g in rows:
         primary, never, _ = expected(g)
-        r = rc.recommend(root, gid, kn)
+        # golden expectations hold "as of" a fixed date: signals decay, so today's date would
+        # turn the gate red by itself (fernhill's contract_win expires 2027-01-25)
+        r = rc.recommend(root, gid, kn, on=mc.to_date(g.meta.get("as_of")) or mc.today())
         top = r["candidates"][0]["product"] if r.get("candidates") else "none"
         page = mc.read_page(root / "wiki" / "accounts" / f"{gid}.md", root)
         rec = [str(x) for x in mc.as_list(page.meta.get("recommended"))] if page and page.meta else []

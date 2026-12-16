@@ -34,7 +34,8 @@ jobs:
         run: |
           set -e
           for t in tests/test_task_visibility.py tests/test_timeout_accounting.py tests/test_split_check.py \
-                   tests/test_reliability_and_traces.py tests/test_care_grader.py tests/test_posix_wrapper.py; do
+                   tests/test_reliability_and_traces.py tests/test_care_grader.py tests/test_posix_wrapper.py \
+                   tests/test_as_of_clock.py; do
             python "$t"
           done
       - name: Leaderboard ranking tests

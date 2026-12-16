@@ -1,5 +1,6 @@
 ---
 type: account
+as_of: '2026-11-02'
 id: tidewater-supplies
 name: Tidewater Supplies Pte Ltd
 market: SG

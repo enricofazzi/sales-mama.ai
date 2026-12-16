@@ -1,5 +1,6 @@
 ---
 type: account
+as_of: '2026-11-02'
 id: copperleaf-retail
 name: Copperleaf Retail Pte Ltd
 market: SG

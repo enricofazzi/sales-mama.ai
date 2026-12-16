@@ -1,5 +1,6 @@
 ---
 type: account
+as_of: '2026-11-02'
 id: nimbus-clinics
 name: Nimbus Clinics Pte. Ltd.
 market: SG

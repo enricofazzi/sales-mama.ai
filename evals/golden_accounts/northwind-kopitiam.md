@@ -1,5 +1,6 @@
 ---
 type: account
+as_of: '2026-11-02'
 id: northwind-kopitiam
 name: Northwind Kopitiam Pte Ltd
 market: SG

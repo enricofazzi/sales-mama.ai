@@ -144,7 +144,10 @@ def run_one(task_dir: Path, shared: Path, adapter: str, trial: int, model: str, 
     before = snapshot(box)
     before_text = {k: read_text(box / k) for k in before}
     env = {k: v for k, v in os.environ.items() if k != "SHB_EXPOSE_TASK_ID"}  # legacy override, never honoured
+    # MAMA_TODAY pins the kit's scripts (recommend.py decays signals by date) to the task's as_of,
+    # so kit-vs-vanilla does not drift with the calendar
     env = {**env, "SHB_ACTIONS": str(actions), "SHB_TASK_ID": handle, "SHB_MODEL": model,
+           "MAMA_TODAY": str(task.get("as_of", "2026-11-02")),
            "PATH": f"{box / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"}
     t0 = time.time()
     infra_error = ""

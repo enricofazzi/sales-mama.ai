@@ -1,5 +1,6 @@
 ---
 type: account
+as_of: '2026-11-02'
 id: kestrel-physio
 name: Kestrel Physio Pte Ltd
 market: SG
