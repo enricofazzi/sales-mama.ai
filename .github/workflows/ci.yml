@@ -2,10 +2,17 @@ name: sales-mama-checks
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, hardened]
 jobs:
   checks:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

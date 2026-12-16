@@ -1,3 +1,5 @@
+> **Unofficial `hardened` branch** of neam-lang/sales-mama.ai: see [docs/FORK.md](docs/FORK.md) for what changed.
+
 <p align="center">
   <img src="docs/assets/hero.png" alt="Sales Mama: the sales harness for Claude Code. Signal to send, you approve each one." width="100%">
 </p>
@@ -253,7 +255,7 @@ git clone https://github.com/neam-lang/sales-mama.ai.git && cd sales-mama.ai
 python3 -m pip install --user -r requirements.txt \
   || python3 -m pip install --user --break-system-packages -r requirements.txt   # Homebrew Python (PEP 668)
 python3 scripts/doctor.py --preflight       # preflight: ok
-python3 scripts/selftest.py                 # 213/213 passed
+python3 scripts/selftest.py                 # all checks pass
 claude                                      # then type: Set me up for Sales Mama
 ```
 
@@ -330,7 +332,7 @@ Codex reads `AGENTS.md` and `.agents/skills/` (`$mama-day`). It has no hooks or 
 ## 📊 Quality
 
 ```bash
-python3 scripts/selftest.py   # 213/213
+python3 scripts/selftest.py   # all checks pass
 python3 scripts/eval.py       # 15 pass · 0 fail · 8 pending
 python3 scripts/lint.py       # 0 errors
 ```
