@@ -869,8 +869,12 @@ def t_recommend(r: Runner) -> None:
                  d.get("reason", ""))
         onto = r.root / "knowledge" / "ontology.yaml"  # the demo ontology has no negative term
         onto_orig = mc.read_text(onto)
-        mc.write_text(onto, onto_orig.replace("signals:\n", "signals:\n  layoffs_or_closure: "
-                                                          "{negative: true, weight: -0.6, decay_days: 180}\n", 1))
+        # keep the file's own line ending: on Windows (core.autocrlf) the checkout is CRLF
+        patched = re.sub(r"signals:(\r?\n)", lambda m: "signals:" + m.group(1) + "  layoffs_or_closure: "
+                         "{negative: true, weight: -0.6, decay_days: 180}" + m.group(1), onto_orig, count=1)
+        if patched == onto_orig:
+            raise AssertionError("ontology.yaml has no 'signals:' line to patch")
+        mc.write_text(onto, patched)
         try:
             d = run(["new_branch_opened — outlet (2026-10-30)", "layoffs_or_closure — closing (2026-10-31)"])
         finally:
