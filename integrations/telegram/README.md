@@ -8,6 +8,11 @@ dedicated clone --publish.ps1|sh every 10 min--> <snapshot folder>/<rep>.json   
 allow.json + PAUSED (manager, in person) --> bot.py (one poller, OS lock) <--> private Telegram chats
 ```
 
+## Try it without a phone
+- Run `python integrations/telegram/demo.py` (options `--rep <id>`, `--date YYYY-MM-DD`; default `mei` on 2026-11-03, 09:00 SGT).
+- It prints the `/day` answer and the morning digest that rep would get, on fictional data from `examples/demo/`.
+- It uses the real snapshot and bot code with an in-memory transport: no token, no network, and nothing written to the repo or `~/.config`.
+
 ## Demo (synthetic data, this PC)
 1. **Create a bot.** In Telegram, open @BotFather, send `/newbot` and copy the token. In BotFather's bot settings, turn off "Allow Groups".
 2. **Save the token.** Run `! python3 scripts/connect.py telegram init` as the manager and type the token. It is stored in `~/.config/sales-mama/telegram.json`, outside the repo.

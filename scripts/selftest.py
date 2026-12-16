@@ -1667,6 +1667,45 @@ def t_telegram(r: Runner) -> None:
         shutil.rmtree(cfg, ignore_errors=True)
 
 
+def t_telegram_demo(r: Runner) -> None:
+    """integrations/telegram/demo.py: /day and the digest for a rep, offline, through the real Bot.step."""
+    root = r.root
+    demo = root / "integrations" / "telegram" / "demo.py"
+    before = r.git("status", "--porcelain", "--untracked-files=all")[1]
+    code, text = _tg_run(r, demo)
+    r.record("telegram demo: runs offline with no token and exits 0", code == 0 and "Your day" in text, text[-400:])
+    r.record("telegram demo: mei's /day has the counts t_rep_digest checks (due 1, overdue 1, drafts 2, 1+1 meetings)",
+             "Due today: 1 (Harbourlight Foods)" in text and "- Overdue: 1\n" in text and "Drafts to review: 2" in text
+             and "Meetings today: 1 (+1 tentative); next 11:00 (tentative)" in text and "Tue 03 Nov" in text, text[:600])
+    r.record("telegram demo: the morning digest is counts only",
+             "Good morning. Today: 1 due, 1 overdue, 2 drafts to review, 1 meeting (+1 tentative)." in text
+             and "Harbourlight" not in text.split("Good morning", 1)[-1].split("\n", 1)[0], text[-400:])
+    r.record("telegram demo: nothing sent holds an email, phone, contact name, slug or location",
+             code == 0 and not re.search(r"@|\+65|9123|Rachel|Tampines|harbourlight-foods|nimbus-clinics|api\.telegram", text), text[:300])
+    c2, t2 = _tg_run(r, demo, "--rep", "arun", "--date", "2026-11-03")
+    c3, t3 = _tg_run(r, demo, "--rep", "nobody")
+    c4, t4 = _tg_run(r, demo, "--date", "2026-11-07")  # a Saturday: no digest, as in the real bot
+    c5, t5 = _tg_run(r, demo, "--date", "03/11/2026")
+    r.record("telegram demo: --rep and --date; unknown rep, bad date refused; no digest on a weekend",
+             c2 == 0 and "Due today: 0" in t2 and "Harbourlight" not in t2 and c3 == 1 and "nobody" in t3
+             and c4 == 0 and "Sat 07 Nov" in t4 and "Good morning" not in t4 and "no digest" in t4 and c5 == 2,
+             t2[-200:] + t3[-200:] + t4[-200:] + t5[-200:])
+    same = r.git("status", "--porcelain", "--untracked-files=all")[1] == before
+    r.record("telegram demo: leaves the repo untouched", same, "")
+    sys.path.insert(0, str(root / "integrations" / "telegram"))
+    import demo as tgdemo
+    import socket
+    blocked = []
+    with tgdemo.no_network():
+        for target in (("127.0.0.1", 9), ("api.telegram.org", 443)):
+            try:
+                socket.create_connection(target, timeout=1)
+            except OSError as exc:
+                blocked.append("demo:" in str(exc))
+    r.record("telegram demo: every network connection is refused while it runs (in-memory transport)",
+             blocked == [True, True], str(blocked))
+
+
 def t_company_check(r: Runner) -> None:
     """registry_data.py + company_check.py on fictional fixtures (examples/demo/company-check/fixtures)."""
     root = r.root
@@ -2668,7 +2707,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.path.insert(0, str(root / "scripts"))
         for test in (t_help, t_no_presentation, t_frontmatter, t_guard, t_lint, t_lint_secrets, t_find, t_index, t_books, t_session,
                      t_sync, t_skills, t_ingest, t_fetch, t_resolve, t_score, t_recommend, t_eval,
-                     t_draft_check, t_send, t_rep_digest, t_telegram, t_company_check, t_company_analytics, t_classify, t_suppress, t_suppression_spec, t_claim, t_claim_race, t_allocate,
+                     t_draft_check, t_send, t_rep_digest, t_telegram, t_telegram_demo, t_company_check, t_company_analytics, t_classify, t_suppress, t_suppression_spec, t_claim, t_claim_race, t_allocate,
                      t_weekly, t_crm_update, t_appointments, t_busy, t_doctor, t_hooks):
             try:
                 test(runner)
